@@ -6,7 +6,6 @@ Checks:
 2. Heartbeat task starts and sends status
 """
 
-import sys
 import os
 from renode_test import *
 
@@ -39,7 +38,7 @@ class STM32BootTest(TestCase):
         self.machine.Start()
 
         # Wait for debug UART initialization message
-        with self.uart.StartRecording() as records:
+        with self.uart.StartRecording():
             self.uart.WaitFor(
                 "Debug UART Initialized",
                 timeout=5.0,
@@ -47,7 +46,7 @@ class STM32BootTest(TestCase):
             )
 
         # Wait for FreeRTOS task creation messages
-        with self.uart.StartRecording() as records:
+        with self.uart.StartRecording():
             self.uart.WaitFor(
                 "All tasks created",
                 timeout=10.0,
@@ -55,7 +54,7 @@ class STM32BootTest(TestCase):
             )
 
         # Wait for heartbeat task to start
-        with self.uart.StartRecording() as records:
+        with self.uart.StartRecording():
             self.uart.WaitFor(
                 "Heartbeat",
                 timeout=10.0,
@@ -63,7 +62,7 @@ class STM32BootTest(TestCase):
             )
 
         # Wait for motor task to start
-        with self.uart.StartRecording() as records:
+        with self.uart.StartRecording():
             self.uart.WaitFor(
                 "Motor",
                 timeout=10.0,
@@ -71,7 +70,7 @@ class STM32BootTest(TestCase):
             )
 
         # Verify ROS2 UART outputs heartbeat JSON
-        with self.uart2.StartRecording() as records:
+        with self.uart2.StartRecording():
             self.uart2.WaitFor(
                 '"t":"h"',
                 timeout=15.0,
@@ -79,7 +78,7 @@ class STM32BootTest(TestCase):
             )
 
         # Check for sensor data JSON
-        with self.uart2.StartRecording() as records:
+        with self.uart2.StartRecording():
             self.uart2.WaitFor(
                 '"t":"s"',
                 timeout=15.0,

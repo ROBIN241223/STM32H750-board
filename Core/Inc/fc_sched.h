@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+
 /* PX4-style cooperative rate scheduler ("work queue" flavour):
  *
  * A single high-rate tick source drives the scheduler (FC_Task, 500 Hz).
@@ -35,9 +36,17 @@ typedef struct {
     uint32_t initialized;
 } fc_sched_t;
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 void FC_Sched_Init(fc_sched_t *sched);
 bool FC_Sched_Add(fc_sched_t *sched, uint32_t interval_us,
                   fc_sched_callback_t callback, void *context);
 void FC_Sched_Tick(fc_sched_t *sched, uint32_t dt_us);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

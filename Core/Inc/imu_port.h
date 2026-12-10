@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include "fc_types.h"
 
+
 typedef enum {
     IMU_PORT_OK = 0,
     IMU_PORT_NO_DATA,
@@ -19,6 +20,14 @@ typedef struct {
     void *context;
 } imu_port_t;
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 void IMU_Port_Null_Init(imu_port_t *port);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

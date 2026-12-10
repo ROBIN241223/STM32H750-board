@@ -23,7 +23,6 @@ def main():
     except Exception:
         pass
     vals = [0.0] * 4
-    buf = ''
     deadline = 0.0
     while True:
         line = sys.stdin.readline()

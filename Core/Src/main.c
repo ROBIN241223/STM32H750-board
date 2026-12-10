@@ -24,6 +24,7 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "debug_uart.h"
+#include "ros2_comm.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -109,6 +110,26 @@ static void MX_USART3_UART_Init(void);
 void StartDefaultTask(void *argument);
 void MX_FREERTOS_Init(void);
 
+#if defined(RENODE_SIMULATION)
+static void RenodeSerialTask(void *argument)
+{
+  (void)argument;
+  for (;;)
+  {
+    float simulated_adc[4] = {1500.0f, 1600.0f, 1700.0f, 1800.0f};
+    uint32_t received = ROS2_Comm_Process();
+    if (received > 0U)
+    {
+      DEBUG_INFO("[SIM] Received %lu ROS2 message(s)", (unsigned long)received);
+    }
+    uint32_t now = osKernelGetTickCount();
+    ROS2_SendStatus(now, 0U, 0U);
+    ROS2_SendSensorData(simulated_adc, 12.0f, 28.5f, now);
+    osDelay(1000U);
+  }
+}
+#endif
+
 /* USER CODE BEGIN PFP */
 
 /* USER CODE END PFP */
@@ -147,6 +168,25 @@ int main(void)
   /* USER CODE BEGIN SysInit */
 
   /* USER CODE END SysInit */
+
+#if defined(RENODE_SIMULATION)
+  /* Keep the Renode image focused on the two serial links. Peripheral models
+   * for camera, storage, and the flight sensors are intentionally absent. */
+  MX_USART1_UART_Init();
+  MX_USART2_UART_Init();
+  osKernelInitialize();
+  Debug_UART_Init();
+  Debug_Test();
+  ROS2_Comm_Init();
+  const osThreadAttr_t simTaskAttributes = {
+    .name = "renodeSerial",
+    .stack_size = 1024U,
+    .priority = osPriorityNormal
+  };
+  (void)osThreadNew(RenodeSerialTask, NULL, &simTaskAttributes);
+  osKernelStart();
+  for (;;) { }
+#else
 
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
@@ -224,6 +264,7 @@ int main(void)
     /* USER CODE BEGIN 3 */
   }
   /* USER CODE END 3 */
+#endif /* RENODE_SIMULATION */
 }
 
 /**
@@ -1302,6 +1343,21 @@ void MPU_Config(void)
   MPU_InitStruct.IsBufferable = MPU_ACCESS_NOT_BUFFERABLE;
 
   HAL_MPU_ConfigRegion(&MPU_InitStruct);
+
+  /* The application is linked to the memory-mapped QSPI address range. The
+   * catch-all no-access region above covers this address, so override it with
+   * an executable, read-only region before enabling the MPU. */
+  MPU_InitStruct.Number = MPU_REGION_NUMBER1;
+  MPU_InitStruct.BaseAddress = 0x90000000U;
+  MPU_InitStruct.Size = MPU_REGION_SIZE_8MB;
+  MPU_InitStruct.SubRegionDisable = 0x00U;
+  MPU_InitStruct.AccessPermission = MPU_REGION_PRIV_RO;
+  MPU_InitStruct.DisableExec = MPU_INSTRUCTION_ACCESS_ENABLE;
+  MPU_InitStruct.IsShareable = MPU_ACCESS_NOT_SHAREABLE;
+  MPU_InitStruct.IsCacheable = MPU_ACCESS_CACHEABLE;
+  MPU_InitStruct.IsBufferable = MPU_ACCESS_NOT_BUFFERABLE;
+  HAL_MPU_ConfigRegion(&MPU_InitStruct);
+
   /* Enables the MPU */
   HAL_MPU_Enable(MPU_PRIVILEGED_DEFAULT);
 

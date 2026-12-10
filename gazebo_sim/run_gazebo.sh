@@ -3,7 +3,8 @@ set -eu
 
 PROJECT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 MODEL_PATH="${PROJECT_DIR}/models"
-WORLD_PATH="${PROJECT_DIR}/worlds/test.world.sdf"
+# GZ_WORLD=obstacle_course -> worlds/obstacle_course.world.sdf (camera + lidar drone)
+WORLD_PATH="${PROJECT_DIR}/worlds/${GZ_WORLD:-test}.world.sdf"
 
 if [ -n "${GZ_SIM_RESOURCE_PATH:-}" ]; then
   export GZ_SIM_RESOURCE_PATH="${MODEL_PATH}:${GZ_SIM_RESOURCE_PATH}"

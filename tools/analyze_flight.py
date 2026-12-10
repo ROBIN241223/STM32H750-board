@@ -60,6 +60,31 @@ def wrap180(deg):
     return (deg + 180.0) % 360.0 - 180.0
 
 
+def yaw_error_ned_deg(row):
+    """Compare Gazebo ENU truth with estimator NED yaw in one frame."""
+    if 'yaw_err_ned_deg' in row:
+        return row['yaw_err_ned_deg']
+    # Older logs stored ENU pose yaw and NED estimator yaw without labels.
+    return wrap180(-row['yaw_pose_deg'] - row['yaw_est_deg'])
+
+
+def setpoint_xy_enu(row):
+    if 'sp_x_enu' in row:
+        return row['sp_x_enu'], row['sp_y_enu']
+    # Legacy logs stored -NED for both horizontal setpoint axes. In this
+    # controller NED X maps to Gazebo +X, while NED Y maps to Gazebo -Y.
+    return -row['sp_x'], row['sp_y']
+
+
+def pitch_error_frd_deg(row):
+    # Gazebo pose is FLU/ENU; estimator pitch is FRD/NED and has opposite sign.
+    return -row['pitch_deg'] - row.get('pitch_est_frd_deg', row.get('pitch_est_deg', 0.0))
+
+
+def roll_error_frd_deg(row):
+    return row['roll_deg'] - row.get('roll_est_frd_deg', row.get('roll_est_deg', 0.0))
+
+
 def section(title):
     print('\n== %s ' % title + '=' * max(0, 66 - len(title)))
 
@@ -109,7 +134,7 @@ def main():
                                                      math.radians(r['pitch_deg']))))
             s[5] = max(s[5], abs(r['roll_deg']))
             s[6] = max(s[6], abs(r['pitch_deg']))
-            s[7] = max(s[7], abs(wrap180(r['yaw_pose_deg'] - r['yaw_est_deg'])))
+            s[7] = max(s[7], abs(yaw_error_ned_deg(r)))
         for key, t0, t1, minz, mtilt, mroll, mpitch, myaw in legs:
             print('%-10s %6.1f %7.1f %8.2f %9.1f %9.1f %9.1f %8.1f' %
                   (LEG_NAMES.get(key, str(key)), t0, t1 - t0, minz, mtilt, mroll, mpitch, myaw))
@@ -130,10 +155,10 @@ def main():
                 print('  %-8.1f %-10s %7.2f %7.2f %8.2f %7.1f %7.1f %7.1f %8.3f' %
                       (r['t'], LEG_NAMES.get(int(r['leg']), r['leg']), r['x'], r['y'], r['z'],
                        r['roll_deg'], r['pitch_deg'],
-                       wrap180(r['yaw_pose_deg'] - r['yaw_est_deg']), r['gyr_z']))
+                       yaw_error_ned_deg(r), r['gyr_z']))
 
-        section('yaw estimator error (est - pose)')
-        errs = [wrap180(r['yaw_pose_deg'] - r['yaw_est_deg']) for r in rows]
+        section('yaw estimator error (NED frame)')
+        errs = [yaw_error_ned_deg(r) for r in rows]
         if errs:
             mean = sum(errs) / len(errs)
             var = sum((e - mean) ** 2 for e in errs) / len(errs)
@@ -147,9 +172,9 @@ def main():
         else:
             print('  (no samples)')
 
-        section('estimator attitude vs truth (roll/pitch)')
-        er = [r['roll_deg'] - r['roll_est_deg'] for r in rows]
-        ep = [r['pitch_deg'] - r['pitch_est_deg'] for r in rows]
+        section('estimator attitude vs truth (FRD/FLU converted)')
+        er = [roll_error_frd_deg(r) for r in rows]
+        ep = [pitch_error_frd_deg(r) for r in rows]
         if er:
             print('  roll  err mean=%+.2f max|%.2f| deg' %
                   (sum(er) / len(er), max(abs(e) for e in er)))
@@ -157,8 +182,10 @@ def main():
                   (sum(ep) / len(ep), max(abs(e) for e in ep)))
 
         section('setpoint tracking (position loop error)')
-        ex = [math.hypot(r['x'] - r['sp_x'], r['y'] - r['sp_y']) for r in rows]
-        ez = [r['z'] - r['sp_z'] for r in rows]
+        xy_sp = [setpoint_xy_enu(r) for r in rows]
+        ex = [math.hypot(r['x'] - sx, r['y'] - sy)
+              for r, (sx, sy) in zip(rows, xy_sp)]
+        ez = [r['z'] - r.get('sp_z_enu', r.get('sp_z', 0.0)) for r in rows]
         print('  xy err mean=%.2f max=%.2f m   z err mean=%+.2f max|%+.2f| m' %
               (sum(ex) / len(ex), max(ex), sum(ez) / len(ez), max(abs(v) for v in ez)))
         wbar = [(r['m0'] + r['m1'] + r['m2'] + r['m3']) / 4.0 for r in rows]

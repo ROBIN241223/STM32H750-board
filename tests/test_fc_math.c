@@ -14,6 +14,8 @@
 #include "fc_orb.h"
 #include "fc_param.h"
 #include "fc_mission.h"
+#include "fc_planner.h"
+#include "fc_avoid.h"
 #include "imu_icm42688.h"
 #include "imu_port_spi.h"
 
@@ -1616,6 +1618,241 @@ static void test_mission_loiter(void)
     printf("test_mission_loiter: r=%.2f v=%.2f a=%.2f t=%.0f s OK\n", r, v, a, t);
 }
 
+static void test_mission_qgc_paths(void)
+{
+    fc_mission_config_t cfg;
+    fc_mission_t m;
+    fc_estimator_state_t st;
+    fc_position_setpoint_t sp;
+    const float dt = 0.02f;
+    float t = 0.0f;
+    float max_v = 0.0f;
+    float max_off_line = 0.0f;
+    float min_r = 1e9f;
+    float max_r = 0.0f;
+    float land_alt_far = 0.0f;
+    float phase_end = 0.0f;
+
+    FC_Mission_ConfigDefault(&cfg);
+    memset(&st, 0, sizeof(st));
+    st.pos_valid = 1U;
+
+    /* takeoff 5 m -> WP (40 N, 0 E) -> CCW loiter 2 laps r=10 around (40, 20)
+     * -> land at (0, 20) */
+    FC_Mission_Init(&m);
+    assert(FC_Mission_Append(&m, FC_MISSION_NAV_TAKEOFF, 0, 0, 0, NAN, 0, 0, 5.0f));
+    assert(FC_Mission_Append(&m, FC_MISSION_NAV_WAYPOINT, 0, 0, 0, NAN, 40.0f, 0.0f, 5.0f));
+    assert(FC_Mission_Append(&m, FC_MISSION_NAV_LOITER_TURNS, 2.0f, 0, -10.0f, NAN, 40.0f, 20.0f, 5.0f));
+    assert(FC_Mission_Append(&m, FC_MISSION_NAV_LAND, 0, 0, 0, NAN, 0.0f, 20.0f, 0.0f));
+    assert(FC_Mission_Start(&m, &st));
+
+    float prev_x = 0.0f;
+    float prev_y = 0.0f;
+    while (FC_Mission_Active(&m)) {
+        const uint32_t idx = FC_Mission_Index(&m);
+        assert(FC_Mission_Update(&cfg, &m, &st, dt, &sp));
+        const float v = sqrtf(sp.velocity_ned[0] * sp.velocity_ned[0] +
+                              sp.velocity_ned[1] * sp.velocity_ned[1]);
+        if (v > max_v) { max_v = v; }
+        /* setpoint never jumps (continuous reference) */
+        assert(fabsf(sp.position_ned[0] - prev_x) < 0.2f);
+        assert(fabsf(sp.position_ned[1] - prev_y) < 0.2f);
+        prev_x = sp.position_ned[0];
+        prev_y = sp.position_ned[1];
+        if (idx == 1U && fabsf(sp.position_ned[1]) > max_off_line) {
+            max_off_line = fabsf(sp.position_ned[1]);   /* WP leg on the line E=0 */
+        }
+        if (idx == 2U && m.loiter_stage == 2U) {
+            const float r = sqrtf((sp.position_ned[0] - 40.0f) * (sp.position_ned[0] - 40.0f) +
+                                  (sp.position_ned[1] - 20.0f) * (sp.position_ned[1] - 20.0f));
+            if (r < min_r) { min_r = r; }
+            if (r > max_r) { max_r = r; }
+            phase_end = m.loiter_phase;
+        }
+        if (idx == 3U && fabsf(sp.position_ned[0]) > 5.0f && -sp.position_ned[2] < 4.9f) {
+            land_alt_far = -sp.position_ned[2];   /* descended before reaching the land point */
+        }
+        st.pos_ned[0] = sp.position_ned[0];
+        st.pos_ned[1] = sp.position_ned[1];
+        st.pos_ned[2] = sp.position_ned[2];
+        t += dt;
+        assert(t < 600.0f);
+    }
+    assert(max_v <= cfg.cruise_speed + 1e-3f);
+    assert(max_off_line < 1e-3f);
+    assert(NEAR(min_r, 10.0f, 0.01f) && NEAR(max_r, 10.0f, 0.01f));
+    assert(phase_end < -2.0f * 6.2831853f + 0.05f);   /* counter-clockwise, 2 laps */
+    assert(land_alt_far == 0.0f);
+    assert(NEAR(sp.position_ned[0], 0.0f, 1e-3f) && NEAR(sp.position_ned[1], 20.0f, 1e-3f));
+    printf("test_mission_qgc_paths: vmax=%.2f t=%.0f s OK\n", max_v, t);
+}
+
+/* wall across the straight leg N 0 -> 20 at N = 10, E -6..+6 */
+static void scan_wall(float pn, float pe, float yaw, float *r, int nb, float maxr)
+{
+    for (int k = 0; k < nb; k++) {
+        const float b = yaw + (float)k * 6.2831853f / (float)nb;
+        const float cn = cosf(b);
+        const float ce = sinf(b);
+        r[k] = -1.0f;
+        if (cn > 1e-3f) {
+            const float t = (10.0f - pn) / cn;
+            const float e = pe + ce * t;
+            if (t > 0.0f && t < maxr && e > -6.0f && e < 6.0f) { r[k] = t; }
+        }
+    }
+}
+
+static void test_planner_detour_and_block(void)
+{
+    float r[72];
+    float pts[2 * FC_PLANNER_MAX_PTS];
+    FC_Planner_Init(0.0f, 0.0f, 1.5f);
+    scan_wall(0.0f, 0.0f, 0.0f, r, 72, 15.0f);
+    FC_Planner_AddScan(r, 72, 0.0f, 6.2831853f / 72.0f, 15.0f, 0.0f, 0.0f, 0.0f);
+    assert(FC_Planner_OccupiedCount() > 5U);
+    assert(!FC_Planner_SegmentFree(0.0f, 0.0f, 20.0f, 0.0f, 15.0f));
+    assert(FC_Planner_SegmentFree(0.0f, 0.0f, 5.0f, 0.0f, 0.0f));
+    /* Hybrid A*: nose towards the wall, then nose away from it (must turn round) */
+    int n = 0;
+    for (int h = 0; h < 2; h++) {
+        n = FC_Planner_Plan(0.0f, 0.0f, (h == 0) ? 0.0f : 3.1415927f, 20.0f, 0.0f, pts, FC_PLANNER_MAX_PTS);
+        assert(n >= 2 && n <= (int)FC_PLANNER_MAX_PTS);
+        assert(NEAR(pts[2 * (n - 1)], 20.0f, 1e-4f) && NEAR(pts[2 * (n - 1) + 1], 0.0f, 1e-4f));
+        /* every segment of the plan clears the wall, and it goes round a wall end */
+        float an = 0.0f, ae = 0.0f, max_e = 0.0f;
+        for (int k = 0; k < n; k++) {
+            assert(FC_Planner_SegmentFree(an, ae, pts[2 * k], pts[2 * k + 1], 0.0f));
+            an = pts[2 * k]; ae = pts[2 * k + 1];
+            if (fabsf(ae) > max_e) { max_e = fabsf(ae); }
+        }
+        assert(max_e > 7.0f);   /* wall end 6 m + 1.5 m clearance */
+    }
+
+    /* goal enclosed by a box -> no path */
+    FC_Planner_Init(0.0f, 0.0f, 1.5f);
+    float hits[4 * 41];
+    int h = 0;
+    for (int k = 0; k <= 40; k++) {
+        const float u = -5.0f + 0.25f * (float)k;
+        hits[h++] = u;   /* placeholder to keep the array used */
+    }
+    (void)hits;
+    for (float u = -5.0f; u <= 5.0f; u += 0.25f) {
+        /* square of side 10 around (20, 0): rays from points just outside each wall */
+        float one = 0.5f;
+        FC_Planner_AddScan(&one, 1, 0.0f, 0.0f, 15.0f, 14.5f, u, 0.0f);           /* wall N=15 */
+        FC_Planner_AddScan(&one, 1, 0.0f, 0.0f, 15.0f, 25.5f, u, 3.1415927f);     /* wall N=25 */
+        FC_Planner_AddScan(&one, 1, 0.0f, 0.0f, 15.0f, 20.0f + u, -5.5f, 1.5707963f);  /* E=-5 */
+        FC_Planner_AddScan(&one, 1, 0.0f, 0.0f, 15.0f, 20.0f + u, 5.5f, -1.5707963f);  /* E=+5 */
+    }
+    assert(FC_Planner_Plan(0.0f, 0.0f, 0.0f, 20.0f, 0.0f, pts, FC_PLANNER_MAX_PTS) < 0);
+    printf("test_planner_detour_and_block: %d pts OK\n", n);
+}
+
+static void test_avoid_replan_and_decisions(void)
+{
+    fc_mission_config_t cfg;
+    fc_mission_t m;
+    fc_estimator_state_t st;
+    fc_position_setpoint_t sp;
+    fc_avoid_t av;
+    float r[72];
+    const float dt = 0.02f;
+
+    FC_Mission_ConfigDefault(&cfg);
+    memset(&st, 0, sizeof(st));
+    st.pos_valid = 1U;
+    st.pos_ned[2] = -6.0f;
+    FC_Planner_Init(0.0f, 0.0f, 1.5f);
+    FC_Avoid_Init(&av, 15.0f);
+    FC_Mission_Init(&m);
+    assert(FC_Mission_Append(&m, FC_MISSION_NAV_WAYPOINT, 0, 0, 0, NAN, 20.0f, 0.0f, 6.0f));
+    assert(FC_Mission_Append(&m, FC_MISSION_NAV_RETURN_TO_LAUNCH, 0, 0, 0, NAN, 0, 0, 0));
+    assert(FC_Mission_Start(&m, &st));
+    const uint32_t rev0 = m.revision;
+
+    /* fly: scan every step, the wall gets mapped, the leg is re-planned */
+    float t = 0.0f;
+    float min_clear = 1e9f;
+    while (FC_Mission_Active(&m) && t < 200.0f) {
+        scan_wall(st.pos_ned[0], st.pos_ned[1], 0.0f, r, 72, 15.0f);
+        FC_Planner_AddScan(r, 72, 0.0f, 6.2831853f / 72.0f, 15.0f, st.pos_ned[0], st.pos_ned[1], 0.0f);
+        const uint32_t s = FC_Avoid_Update(&av, &m, &st, dt);
+        assert(s != FC_AVOID_BLOCKED);
+        assert(FC_Mission_Update(&cfg, &m, &st, dt, &sp));
+        st.pos_ned[0] = sp.position_ned[0];
+        st.pos_ned[1] = sp.position_ned[1];
+        st.pos_ned[2] = sp.position_ned[2];
+        /* distance to the wall segment N=10, E in [-6, 6] */
+        const float e = fminf(fmaxf(st.pos_ned[1], -6.0f), 6.0f);
+        const float d = sqrtf((st.pos_ned[0] - 10.0f) * (st.pos_ned[0] - 10.0f) +
+                              (st.pos_ned[1] - e) * (st.pos_ned[1] - e));
+        if (d < min_clear) { min_clear = d; }
+        t += dt;
+        if (FC_Mission_Index(&m) >= 1U && m.items[FC_Mission_Index(&m)].cmd == FC_MISSION_NAV_RETURN_TO_LAUNCH) {
+            break;
+        }
+    }
+    assert(av.replans >= 1U);
+    assert(m.revision != rev0);
+    assert(min_clear > 1.0f);
+    assert(NEAR(st.pos_ned[0], 20.0f, 0.9f) && NEAR(st.pos_ned[1], 0.0f, 0.9f));
+
+    /* decisions while paused */
+    FC_Mission_Pause(&m, true);
+    av.waiting = 1U;
+    assert(FC_Avoid_Decision(&av, &m, &st, FC_AVOID_CHOICE_LAND));
+    assert(m.paused == 0U && av.waiting == 0U);
+    assert(m.items[m.count - 1U].cmd == FC_MISSION_NAV_LAND);
+    assert(NEAR(m.items[m.count - 1U].x, st.pos_ned[0], 1e-4f));
+
+    FC_Mission_Pause(&m, true);
+    av.waiting = 1U;
+    assert(FC_Avoid_Decision(&av, &m, &st, FC_AVOID_CHOICE_HOME));
+    assert(m.items[m.count - 1U].cmd == FC_MISSION_NAV_LAND);
+    assert(m.items[m.count - 2U].cmd == FC_MISSION_NAV_RETURN_TO_LAUNCH);
+
+    FC_Mission_Pause(&m, true);
+    av.waiting = 1U;
+    assert(FC_Avoid_Decision(&av, &m, &st, FC_AVOID_CHOICE_BACK));
+    /* the back point carries PAUSE_AFTER and sits at the start of the leg */
+    uint32_t k = FC_Mission_Index(&m);
+    while ((m.items[k].flags & FC_MISSION_ITEM_PAUSE_AFTER) == 0U) { k++; assert(k < m.count); }
+    assert(NEAR(m.items[k].x, m.leg_start_x, 1e-4f));
+    assert(!FC_Avoid_Decision(&av, &m, &st, 9U));
+    printf("test_avoid_replan_and_decisions: replans=%u clearance=%.2f m OK\n",
+           (unsigned)av.replans, min_clear);
+}
+
+static void test_estimator_no_bias_learning_in_air(void)
+{
+    fc_estimator_config_t cfg;
+    fc_estimator_state_t st;
+    fc_imu_sample_t s;
+    FC_Estimator_ConfigDefault(&cfg);
+    memset(&st, 0, sizeof(st));
+    memset(&s, 0, sizeof(s));
+    FC_Estimator_Init(&cfg, &st);
+    s.accel_mps2[2] = -9.80665f;
+    for (uint32_t i = 0U; i < 400U; i++) {
+        s.timestamp_us = 1000U + i * 2000U;
+        (void)FC_Estimator_Update(&cfg, &st, &s);
+    }
+    /* hovering, turning slowly in roll at 0.02 rad/s: passes "at rest" */
+    FC_Estimator_SetInAir(&cfg, true);
+    s.gyro_rad_s[0] = 0.02f;
+    const float roll0 = st.roll_rad;
+    for (uint32_t i = 0U; i < 1000U; i++) {   /* 2 s */
+        s.timestamp_us = 1000U + (400U + i) * 2000U;
+        (void)FC_Estimator_Update(&cfg, &st, &s);
+    }
+    assert(fabsf(cfg.gyro_bias_rad_s[0]) < 1e-4f);
+    /* the real rotation shows up in the attitude (minus the tilt pull) */
+    assert((st.roll_rad - roll0) > 0.01f);
+    printf("test_estimator_no_bias_learning_in_air: droll=%.3f rad OK\n", st.roll_rad - roll0);
+}
+
 static void test_mission_yaw(void)
 {
     fc_mission_config_t cfg;
@@ -1683,6 +1920,10 @@ int main(void)
     test_mission_config_defaults();
     test_mission_hold_sequence();
     test_mission_loiter();
+    test_mission_qgc_paths();
+    test_planner_detour_and_block();
+    test_avoid_replan_and_decisions();
+    test_estimator_no_bias_learning_in_air();
     test_mission_yaw();
     printf("ALL TESTS PASSED\n");
     return 0;

@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+
 /* Phase E: land detector compressed from PX4 MulticopterLandDetector.
  *
  * Four boolean outputs with hysteresis that follow PX4: freefall, then
@@ -47,11 +48,19 @@ typedef struct {
     uint32_t freefall;
 } fc_land_out_t;
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 void FC_Land_ConfigDefault(fc_land_config_t *config);
 void FC_Land_Init(fc_land_config_t *config, fc_land_state_t *state);
 bool FC_Land_Update(fc_land_config_t *config, fc_land_state_t *state,
                     float thrust_norm, float vz, float vxy, float rot_xy_rad_s,
                     float accel_norm, float dist_bottom_m, float dt,
                     fc_land_out_t *out);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

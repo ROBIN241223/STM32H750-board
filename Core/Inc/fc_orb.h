@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include "fc_types.h"
 
+
 /* Minimal uORB-style publish/subscribe bus (single writer, single reader,
  * latest-value-kept) mirroring the PX4 uORB semantics used by the control
  * pipeline: a module publishes a topic, others copy the latest message.
@@ -106,11 +107,19 @@ typedef struct {
     uint32_t pos_valid;
 } fc_orb_sensor_gps_t;
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 void FC_Orb_Init(void);
 bool FC_Orb_Publish(fc_orb_id_t id, const void *data);
 bool FC_Orb_Copy(fc_orb_id_t id, void *data);
 bool FC_Orb_Updated(fc_orb_id_t id);
 bool FC_Orb_Valid(fc_orb_id_t id);
 void FC_Orb_Reset(void);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

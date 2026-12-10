@@ -1,0 +1,69 @@
+/**
+ * @file    fc_planner.h
+ * @brief   Onboard obstacle map + Hybrid A* path planner for mission re-planning.
+ *
+ * A local 2-D occupancy grid (NED north/east, centred on home) is filled from
+ * a 360 deg range scan taken in the horizontal plane at the vehicle altitude
+ * (the same data PX4 receives as OBSTACLE_DISTANCE). Occupied cells are
+ * inflated by the vehicle radius + safety margin. Hybrid A* searches that
+ * inflated grid over (north, east, heading) with arcs of bounded curvature
+ * (turn radius FC_PLANNER_TURN_R_M), guided by a 2-D Dijkstra distance to the
+ * goal, and closes with an analytic arc + straight shot. The resulting path
+ * is reduced to waypoints that stay within 0.3 m of it. Unknown space is
+ * treated as free, so the plan is re-checked as new scans arrive.
+ *
+ * Storage is static (~380 KB at 160x160); on the STM32H750 it belongs in AXI
+ * SRAM. Not re-entrant.
+ */
+#ifndef FC_PLANNER_H
+#define FC_PLANNER_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#define FC_PLANNER_N        160      /* cells per side */
+#define FC_PLANNER_RES_M    0.5f     /* cell size (m): map covers +-40 m */
+#define FC_PLANNER_MAX_PTS  20       /* waypoints returned by one plan */
+#define FC_PLANNER_TURN_R_M 2.5f     /* minimum turn radius of the planned path */
+#define FC_PLANNER_HA_NODES 6144     /* Hybrid A* search budget (nodes) */
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Clear the map; (center_n, center_e) becomes the map centre. inflate_m is the
+ * clearance kept from every obstacle (vehicle radius + margin). */
+void FC_Planner_Init(float center_n, float center_e, float inflate_m);
+
+/* Insert one scan. ranges[i] is the distance (m) along body bearing
+ * angle0 + i*step (rad, clockwise from the nose, FRD); a value <= 0 or
+ * >= max_range means "nothing within range" (the ray is still marked free). */
+void FC_Planner_AddScan(const float *ranges, uint32_t count, float angle0_rad,
+                        float step_rad, float max_range_m,
+                        float pos_n, float pos_e, float yaw_rad);
+
+/* true if (n,e) lies within the inflated obstacle area */
+bool FC_Planner_Blocked(float n, float e);
+
+/* true if the straight segment is clear of inflated obstacles, checked for at
+ * most max_len_m from its start (sensor horizon); max_len_m <= 0 = full. */
+bool FC_Planner_SegmentFree(float n0, float e0, float n1, float e1, float max_len_m);
+
+/* Same check, but a start inside the inflation band (vehicle already close to
+ * an obstacle) may leave it: only blocked cells after the first free one count. */
+bool FC_Planner_PathClear(float n0, float e0, float n1, float e1, float max_len_m);
+
+/* Hybrid A* from (n0,e0) flying heading yaw0 (rad, NED) to (n1,e1). Writes the
+ * waypoints after the start, the last one being exactly the goal, into
+ * out_ne[2*k] (north) / out_ne[2*k+1] (east). Returns the number of points, or
+ * -1 if no path exists inside the map (or the search budget runs out). */
+int FC_Planner_Plan(float n0, float e0, float yaw0, float n1, float e1, float *out_ne, int max_pts);
+
+/* number of occupied (non-inflated) cells, for telemetry/tests */
+uint32_t FC_Planner_OccupiedCount(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

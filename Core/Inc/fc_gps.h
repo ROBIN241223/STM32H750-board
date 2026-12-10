@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+
 /* GNSS receiver front end: turns lat/lon/alt fixes into a local NED position
  * relative to a home point, behind sanity gates that keep a bad fix out of the
  * control loop.
@@ -70,6 +71,10 @@ typedef struct {
     uint32_t initialized;
 } fc_gps_state_t;
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 void FC_GPS_ConfigDefault(fc_gps_config_t *config);
 void FC_GPS_Init(fc_gps_config_t *config, fc_gps_state_t *state);
 
@@ -96,5 +101,9 @@ bool FC_GPS_Update(fc_gps_config_t *config, fc_gps_state_t *state,
 bool FC_GPS_GetLocal(const fc_gps_state_t *state, float pos_ned[3], float vel_ned[3]);
 
 bool FC_GPS_IsValid(const fc_gps_state_t *state);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

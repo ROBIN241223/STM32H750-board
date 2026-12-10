@@ -9,6 +9,12 @@
 
 #define FC_MISSION_PI 3.14159265358979323846f
 #define FC_MISSION_TWO_PI 6.28318530717958647692f
+#define FC_MISSION_LEASH_M 4.0f   /* max lead of the reference over the vehicle */
+
+#define FC_MISSION_LOITER_INIT 0U
+#define FC_MISSION_LOITER_APPROACH 1U
+#define FC_MISSION_LOITER_CIRCLE 2U
+#define FC_MISSION_LOITER_SPIRAL 3U
 
 static float deg2rad(float d)
 {
@@ -36,6 +42,8 @@ void FC_Mission_ConfigDefault(fc_mission_config_t *config)
     config->climb_rate = 0.4f;
     config->descend_rate = 0.3f;
     config->land_alt = 0.05f;
+    config->cruise_speed = 5.0f;   /* PX4 MPC_XY_CRUISE default */
+    config->acc_xy = 1.5f;
 }
 
 void FC_Mission_Init(fc_mission_t *mission)
@@ -58,13 +66,70 @@ bool FC_Mission_Append(fc_mission_t *mission, uint32_t cmd, float p1, float p2,
     item->x = x;
     item->y = y;
     item->z = z;
+    item->flags = 0U;
     mission->count++;
     return true;
+}
+
+bool FC_Mission_Insert(fc_mission_t *mission, uint32_t index, const fc_mission_item_t *item)
+{
+    if ((mission == NULL) || (item == NULL) || (mission->count >= FC_MISSION_MAX_ITEMS) ||
+        (index > mission->count)) {
+        return false;
+    }
+    for (uint32_t i = mission->count; i > index; i--) {
+        mission->items[i] = mission->items[i - 1U];
+    }
+    mission->items[index] = *item;
+    mission->count++;
+    mission->revision++;
+    return true;
+}
+
+void FC_Mission_Remove(fc_mission_t *mission, uint32_t index)
+{
+    if ((mission == NULL) || (index >= mission->count)) {
+        return;
+    }
+    for (uint32_t i = index; (i + 1U) < mission->count; i++) {
+        mission->items[i] = mission->items[i + 1U];
+    }
+    mission->count--;
+    mission->revision++;
+}
+
+void FC_Mission_Truncate(fc_mission_t *mission, uint32_t count)
+{
+    if ((mission != NULL) && (count < mission->count)) {
+        mission->count = count;
+        mission->revision++;
+    }
+}
+
+void FC_Mission_Pause(fc_mission_t *mission, bool paused)
+{
+    if (mission != NULL) {
+        mission->paused = paused ? 1U : 0U;
+        mission->ref_v = 0.0f;
+    }
 }
 
 void FC_Mission_Reset(fc_mission_t *mission)
 {
     FC_Mission_Init(mission);
+}
+
+static void reset_leg(fc_mission_t *mission)
+{
+    mission->leg_t = 0.0f;
+    mission->hold_t = 0.0f;
+    mission->phi0 = 0.0f;
+    mission->laps_full = 0.0f;
+    mission->ref_v = 0.0f;
+    mission->loiter_stage = FC_MISSION_LOITER_INIT;
+    mission->loiter_dir = 1.0f;
+    mission->loiter_phase = 0.0f;
+    mission->loiter_t = 0.0f;
 }
 
 bool FC_Mission_Start(fc_mission_t *mission, const fc_estimator_state_t *state)
@@ -75,16 +140,22 @@ bool FC_Mission_Start(fc_mission_t *mission, const fc_estimator_state_t *state)
     mission->index = 0U;
     mission->active = 1U;
     mission->mission_t = 0.0f;
-    mission->leg_t = 0.0f;
-    mission->hold_t = 0.0f;
-    mission->phi0 = 0.0f;
-    mission->laps_full = 0.0f;
+    reset_leg(mission);
     if (state != NULL) {
         mission->ref_alt = -state->pos_ned[2];
         if (mission->ref_alt < 0.0f) { mission->ref_alt = 0.0f; }
+        mission->ref_x = state->pos_ned[0];
+        mission->ref_y = state->pos_ned[1];
     } else {
         mission->ref_alt = 0.0f;
+        mission->ref_x = 0.0f;
+        mission->ref_y = 0.0f;
     }
+    mission->tgt_x = mission->ref_x;
+    mission->tgt_y = mission->ref_y;
+    mission->leg_start_x = mission->ref_x;
+    mission->leg_start_y = mission->ref_y;
+    mission->paused = 0U;
     mission->ref_alt_prev = mission->ref_alt;
     return true;
 }
@@ -104,16 +175,84 @@ uint32_t FC_Mission_Count(const fc_mission_t *mission)
     return (mission != NULL) ? mission->count : 0U;
 }
 
+void FC_Mission_RestartLeg(fc_mission_t *mission)
+{
+    if (mission != NULL) {
+        reset_leg(mission);
+        if (mission->index < mission->count) {
+            mission->active = 1U;
+        }
+    }
+}
+
 static void advance(fc_mission_t *mission)
 {
+    const uint32_t flags = mission->items[mission->index].flags;
+    if ((flags & FC_MISSION_ITEM_DETOUR) == 0U) {
+        /* a real mission point was completed: the next leg starts here */
+        mission->leg_start_x = mission->ref_x;
+        mission->leg_start_y = mission->ref_y;
+    }
     mission->index++;
-    mission->leg_t = 0.0f;
-    mission->hold_t = 0.0f;
-    mission->phi0 = 0.0f;
-    mission->laps_full = 0.0f;
+    reset_leg(mission);
+    if ((flags & FC_MISSION_ITEM_PAUSE_AFTER) != 0U) {
+        mission->paused = 1U;
+    }
     if (mission->index >= mission->count) {
         mission->active = 0U;
     }
+}
+
+/* Move the horizontal reference point (PX4 trajectory "carrot") along the
+ * straight line toward (gx, gy): accelerate at acc_xy up to cruise_speed and
+ * brake on sqrt(2*a*d) so it stops exactly on the goal.  The reference never
+ * runs more than FC_MISSION_LEASH_M ahead of the vehicle.  Returns the
+ * remaining distance of the reference to the goal and the velocity
+ * feed-forward of the reference. */
+static float move_ref(const fc_mission_config_t *config, fc_mission_t *mission,
+                      float gx, float gy, float px, float py, float dt,
+                      float *vff_x, float *vff_y)
+{
+    const float dx = gx - mission->ref_x;
+    const float dy = gy - mission->ref_y;
+    const float d = sqrtf(dx * dx + dy * dy);
+    const float acc = (config->acc_xy > 0.05f) ? config->acc_xy : 0.05f;
+
+    *vff_x = 0.0f;
+    *vff_y = 0.0f;
+    if (d < 1e-3f) {
+        mission->ref_x = gx;
+        mission->ref_y = gy;
+        mission->ref_v = 0.0f;
+        return 0.0f;
+    }
+
+    float v_cap = (config->cruise_speed > 0.1f) ? config->cruise_speed : 0.1f;
+    const float v_brake = sqrtf(2.0f * acc * d);
+    if (v_brake < v_cap) { v_cap = v_brake; }
+    const float lead = sqrtf((mission->ref_x - px) * (mission->ref_x - px) +
+                             (mission->ref_y - py) * (mission->ref_y - py));
+    if (lead > FC_MISSION_LEASH_M) { v_cap = 0.0f; }
+
+    if (mission->ref_v < v_cap) {
+        mission->ref_v = fminf(mission->ref_v + acc * dt, v_cap);
+    } else {
+        mission->ref_v = fmaxf(mission->ref_v - 2.0f * acc * dt, v_cap);
+    }
+    const float step = fminf(mission->ref_v * dt, d);
+    const float ux = dx / d;
+    const float uy = dy / d;
+    mission->ref_x += ux * step;
+    mission->ref_y += uy * step;
+    if ((d - step) < 1e-3f) {
+        mission->ref_x = gx;
+        mission->ref_y = gy;
+        mission->ref_v = 0.0f;
+        return 0.0f;
+    }
+    *vff_x = ux * mission->ref_v;
+    *vff_y = uy * mission->ref_v;
+    return d - step;
 }
 
 bool FC_Mission_Update(const fc_mission_config_t *config, fc_mission_t *mission,
@@ -124,13 +263,23 @@ bool FC_Mission_Update(const fc_mission_config_t *config, fc_mission_t *mission,
     }
 
     const fc_mission_item_t *it = &mission->items[mission->index];
-    const float xeast = state->pos_ned[0];
-    const float ynorth = state->pos_ned[1];
+    const float px = state->pos_ned[0];
+    const float py = state->pos_ned[1];
     const float alt_now = -state->pos_ned[2];
 
     memset(sp, 0, sizeof(*sp));
 
     mission->mission_t += dt;
+    if (mission->paused != 0U) {
+        /* PX4 Hold: stay at the reference point and altitude, wait for the GCS */
+        mission->ref_v = 0.0f;
+        sp->position_ned[0] = mission->ref_x;
+        sp->position_ned[1] = mission->ref_y;
+        sp->position_ned[2] = -mission->ref_alt;
+        mission->ref_alt_prev = mission->ref_alt;
+        sp->yaw_ned = 0.0f;
+        return true;
+    }
     mission->leg_t += dt;
 
     float tgt_x = 0.0f;
@@ -162,7 +311,7 @@ bool FC_Mission_Update(const fc_mission_config_t *config, fc_mission_t *mission,
     case FC_MISSION_NAV_LOITER_TIME:
         cx = it->x;
         cy = it->y;
-        radius = it->p3;
+        radius = fabsf(it->p3);
         tgt_alt = it->z;
         loiter_leg = true;
         break;
@@ -178,80 +327,159 @@ bool FC_Mission_Update(const fc_mission_config_t *config, fc_mission_t *mission,
         return false;
     }
 
-    float s = 1.0f;      /* radius scaling for the spiral entry */
-    float phi = 0.0f;
-    float cos_a = 1.0f;
-    float sin_a = 0.0f;
+    bool loiter_done = false;
     float vx = 0.0f;
     float vy = 0.0f;
     float ax = 0.0f;
     float ay = 0.0f;
 
     if (loiter_leg) {
-        if (mission->leg_t < 1e-4f) {
-            mission->phi0 = atan2f(ynorth - cy, xeast - cx);
+        /* PX4 convention: positive radius = clockwise seen from above (NED). */
+        const float dir = (it->p3 < 0.0f) ? -1.0f : 1.0f;
+        float om = config->loiter_omega;
+        if ((radius > 0.1f) && (config->cruise_speed > 0.1f) &&
+            ((radius * om) > config->cruise_speed)) {
+            om = config->cruise_speed / radius;   /* keep the circle at cruise speed */
         }
-        phi = mission->phi0 + config->loiter_omega * mission->leg_t;
-        cos_a = cosf(phi);
-        sin_a = sinf(phi);
-        /* smooth spiral ramp: s(t) = (1-cos(pi t/tau))/2 gives s(0)=1, s'(0)=0,
-         * s'(tau)=0 so the drone enters the circle with zero velocity shock. */
-        if (config->loiter_ramp_s > 1e-3f) {
-            const float u = mission->leg_t / config->loiter_ramp_s;
-            if (u <= 1.0f) {
+        const float ramp = config->loiter_ramp_s;
+
+        if (mission->loiter_stage == FC_MISSION_LOITER_INIT) {
+            const float d_c = sqrtf((px - cx) * (px - cx) + (py - cy) * (py - cy));
+            mission->loiter_dir = dir;
+            mission->phi0 = atan2f(py - cy, px - cx);
+            mission->loiter_t = 0.0f;
+            mission->loiter_phase = 0.0f;
+            /* near the centre: spiral out; otherwise fly onto the circle first */
+            mission->loiter_stage = (d_c < 0.5f * radius) ? FC_MISSION_LOITER_SPIRAL
+                                                          : FC_MISSION_LOITER_APPROACH;
+            if (radius < 0.1f) { mission->loiter_stage = FC_MISSION_LOITER_APPROACH; }
+        }
+
+        if (mission->loiter_stage == FC_MISSION_LOITER_APPROACH) {
+            const float ex = cx + radius * cosf(mission->phi0);
+            const float ey = cy + radius * sinf(mission->phi0);
+            const float rem = move_ref(config, mission, ex, ey, px, py, dt, &vx, &vy);
+            sp->position_ned[0] = mission->ref_x;
+            sp->position_ned[1] = mission->ref_y;
+            const float dxy = sqrtf((ex - px) * (ex - px) + (ey - py) * (ey - py));
+            if ((rem < 1e-3f) && (dxy <= config->accept_xy)) {
+                mission->loiter_stage = FC_MISSION_LOITER_CIRCLE;
+                mission->loiter_t = 0.0f;
+                mission->loiter_phase = 0.0f;
+            }
+        } else if (mission->loiter_stage == FC_MISSION_LOITER_CIRCLE) {
+            /* constant radius, angular speed ramps 0 -> om with a smoothstep */
+            const float tau = mission->loiter_t;
+            float w = om;
+            float wdot = 0.0f;
+            float phase;
+            if ((ramp > 1e-3f) && (tau < ramp)) {
+                const float u = tau / ramp;
+                const float u2 = u * u;
+                const float u3 = u2 * u;
+                const float u4 = u2 * u2;
+                w = om * (10.0f * u3 - 15.0f * u4 + 6.0f * u4 * u);
+                wdot = om * (30.0f * u2 - 60.0f * u3 + 30.0f * u4) / ramp;
+                phase = om * ramp * (2.5f * u4 - 3.0f * u4 * u + u4 * u2);
+            } else {
+                phase = om * (0.5f * ((ramp > 1e-3f) ? ramp : 0.0f) +
+                              (tau - ((ramp > 1e-3f) ? ramp : 0.0f)));
+            }
+            phase *= dir;
+            const float phi = mission->phi0 + phase;
+            const float c = cosf(phi);
+            const float sn = sinf(phi);
+            sp->position_ned[0] = cx + radius * c;
+            sp->position_ned[1] = cy + radius * sn;
+            vx = -dir * w * radius * sn;
+            vy = dir * w * radius * c;
+            ax = -w * w * radius * c - dir * wdot * radius * sn;
+            ay = -w * w * radius * sn + dir * wdot * radius * c;
+            mission->loiter_phase = phase;
+            mission->laps_full = fabsf(phase) / FC_MISSION_TWO_PI;
+            mission->loiter_t += dt;
+            if (it->cmd == FC_MISSION_NAV_LOITER_TURNS) {
+                loiter_done = mission->laps_full >= it->p1;
+            } else {
+                loiter_done = mission->loiter_t >= it->p1;
+            }
+        } else {
+            /* SPIRAL: start at the centre, radius grows smoothly to R. */
+            mission->loiter_t += dt;
+            const float t_l = mission->loiter_t;
+            const float phi = mission->phi0 + dir * om * t_l;
+            const float c = cosf(phi);
+            const float sn = sinf(phi);
+            float s = 1.0f;
+            if ((ramp > 1e-3f) && (t_l <= ramp)) {
                 /* smoothstep S-curve: s(0)=s'(0)=s''(0)=0, s(1)=1, s'(1)=s''(1)=0.
                  * No acceleration feed-forward during the ramp; a spiral entry
-                 * with a raw axial acc_ff (R*s`` ~ 6 m/s2) at t=0 tips the
+                 * with a raw axial acc_ff (R*s'' ~ 6 m/s2) at t=0 tips the
                  * vehicle over. Velocity ff builds smoothly from zero. */
+                const float u = t_l / ramp;
                 const float u2 = u * u;
                 const float u3 = u2 * u;
                 s = 10.0f * u3 - 15.0f * u2 * u2 + 6.0f * u2 * u3;
-                const float sd = (30.0f * u2 - 60.0f * u3 + 30.0f * u2 * u2) / config->loiter_ramp_s;
-                const float om = config->loiter_omega;
-                vx = radius * (sd * cos_a - s * om * sin_a);
-                vy = radius * (sd * sin_a + s * om * cos_a);
-                ax = 0.0f;
-                ay = 0.0f;
+                const float sd = (30.0f * u2 - 60.0f * u3 + 30.0f * u2 * u2) / ramp;
+                vx = radius * (sd * c - s * dir * om * sn);
+                vy = radius * (sd * sn + s * dir * om * c);
             } else {
-                s = 1.0f;
+                vx = -dir * radius * om * sn;
+                vy = dir * radius * om * c;
+                ax = -radius * om * om * c;
+                ay = -radius * om * om * sn;
+                mission->laps_full = om * (t_l - ramp) / FC_MISSION_TWO_PI;
+            }
+            sp->position_ned[0] = cx + radius * s * c;
+            sp->position_ned[1] = cy + radius * s * sn;
+            mission->loiter_phase = dir * om * t_l;
+            if (it->cmd == FC_MISSION_NAV_LOITER_TURNS) {
+                loiter_done = mission->laps_full >= it->p1;
+            } else {
+                loiter_done = (t_l > ramp) && ((t_l - ramp) >= it->p1);
             }
         }
-        mission->tgt_x = cx + radius * s * cos_a;
-        mission->tgt_y = cy + radius * s * sin_a;
-        sp->position_ned[0] = mission->tgt_x;
-        sp->position_ned[1] = mission->tgt_y;
-        if (s == 1.0f) {
-            const float rv = radius * config->loiter_omega;
-            const float ra = radius * config->loiter_omega * config->loiter_omega;
-            vx = -rv * sin_a;
-            vy = rv * cos_a;
-            ax = -ra * cos_a;
-            ay = -ra * sin_a;
+        if (mission->loiter_stage != FC_MISSION_LOITER_APPROACH) {
+            /* the next leg starts its reference where the circle left it */
+            mission->ref_x = sp->position_ned[0];
+            mission->ref_y = sp->position_ned[1];
         }
-        sp->velocity_ned[0] = vx;
-        sp->velocity_ned[1] = vy;
-        sp->acceleration_ned[0] = ax;
-        sp->acceleration_ned[1] = ay;
+        mission->tgt_x = sp->position_ned[0];
+        mission->tgt_y = sp->position_ned[1];
 
         mission->ref_alt = approach_alt(mission->ref_alt, tgt_alt,
                                         config->climb_rate, config->descend_rate, dt);
     } else {
         mission->tgt_x = tgt_x;
         mission->tgt_y = tgt_y;
-        sp->position_ned[0] = tgt_x;
-        sp->position_ned[1] = tgt_y;
+        const float rem = move_ref(config, mission, tgt_x, tgt_y, px, py, dt, &vx, &vy);
+        sp->position_ned[0] = mission->ref_x;
+        sp->position_ned[1] = mission->ref_y;
+        const float dxy_goal = sqrtf((tgt_x - px) * (tgt_x - px) + (tgt_y - py) * (tgt_y - py));
 
         if (it->cmd == FC_MISSION_NAV_LAND) {
-            /* descend toward the pad; never below land_alt */
-            mission->ref_alt -= config->descend_rate * dt;
-            if (mission->ref_alt < config->land_alt) {
-                mission->ref_alt = config->land_alt;
+            /* PX4: fly to the land point at the current altitude, then descend;
+             * never below land_alt */
+            if ((rem < 1e-3f) && (dxy_goal <= config->accept_xy)) {
+                mission->ref_alt -= config->descend_rate * dt;
+                if (mission->ref_alt < config->land_alt) {
+                    mission->ref_alt = config->land_alt;
+                }
             }
+        } else if ((it->cmd == FC_MISSION_NAV_TAKEOFF) && (alt_now < 0.5f * tgt_alt)) {
+            /* vertical takeoff first: hold the horizontal reference until airborne */
+            mission->ref_alt = approach_alt(mission->ref_alt, tgt_alt,
+                                            config->climb_rate, config->descend_rate, dt);
         } else {
             mission->ref_alt = approach_alt(mission->ref_alt, tgt_alt,
                                             config->climb_rate, config->descend_rate, dt);
         }
     }
+
+    sp->velocity_ned[0] = vx;
+    sp->velocity_ned[1] = vy;
+    sp->acceleration_ned[0] = ax;
+    sp->acceleration_ned[1] = ay;
 
     /* vertical feed-forward keeps the climb/descent profile tight */
     if (dt > 0.0f) {
@@ -277,22 +505,20 @@ bool FC_Mission_Update(const fc_mission_config_t *config, fc_mission_t *mission,
 
     /* --- leg completion -------------------------------------------------- */
     if (loiter_leg) {
-        if (it->cmd == FC_MISSION_NAV_LOITER_TURNS) {
-            if (mission->leg_t >= config->loiter_ramp_s) {
-                mission->laps_full = config->loiter_omega * (mission->leg_t - config->loiter_ramp_s);
-                mission->laps_full /= FC_MISSION_TWO_PI;
-            }
-            if (mission->laps_full >= it->p1) {
-                advance(mission);
-            }
-        } else if (mission->leg_t >= (config->loiter_ramp_s + it->p1)) {
+        if (loiter_done) {
             advance(mission);
         }
     } else if (reachable_leg) {
-        const float dxy = sqrtf((mission->tgt_x - xeast) * (mission->tgt_x - xeast) +
-                                (mission->tgt_y - ynorth) * (mission->tgt_y - ynorth));
+        const float dxy = sqrtf((mission->tgt_x - px) * (mission->tgt_x - px) +
+                                (mission->tgt_y - py) * (mission->tgt_y - py));
+        const float ref_d = sqrtf((mission->tgt_x - mission->ref_x) * (mission->tgt_x - mission->ref_x) +
+                                  (mission->tgt_y - mission->ref_y) * (mission->tgt_y - mission->ref_y));
         const float dz = fabsf(tgt_alt - alt_now);
-        const bool xy_ok = dxy <= config->accept_xy;
+        float accept = config->accept_xy;
+        if ((it->cmd == FC_MISSION_NAV_WAYPOINT) && (it->p2 > accept)) {
+            accept = it->p2;   /* MAV_CMD_NAV_WAYPOINT param2: acceptance radius */
+        }
+        const bool xy_ok = (dxy <= accept) && (ref_d < 1e-3f);
         const bool z_ok = dz <= config->alt_accept;
         float hold_target = 0.0f;
 
@@ -315,11 +541,15 @@ bool FC_Mission_Update(const fc_mission_config_t *config, fc_mission_t *mission,
     }
 
     if (mission->active == 0U) {
-        /* land leg finished: freeze at the pad */
-        sp->position_ned[0] = 0.0f;
-        sp->position_ned[1] = 0.0f;
+        /* last leg finished: freeze over the final point on the ground */
+        sp->position_ned[0] = mission->ref_x;
+        sp->position_ned[1] = mission->ref_y;
         sp->position_ned[2] = -config->land_alt;
+        sp->velocity_ned[0] = 0.0f;
+        sp->velocity_ned[1] = 0.0f;
         sp->velocity_ned[2] = 0.0f;
+        sp->acceleration_ned[0] = 0.0f;
+        sp->acceleration_ned[1] = 0.0f;
         sp->yaw_ned = state->yaw_rad;
     }
 

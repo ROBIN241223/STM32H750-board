@@ -17,6 +17,15 @@ export GZ_IP="${GZ_IP:-127.0.0.1}"
 # nhìn thấy server khi sim chạy kèm GUI.
 export GZ_PARTITION="${GZ_PARTITION:-stm32_h750_sim}"
 
+# Laptop có 2 GPU (Intel Iris Xe + RTX 3050). Mặc định Gazebo render trên Intel
+# iGPU, card này đồng thời vẽ desktop nên cả máy bị giật. Ép PRIME offload sang
+# NVIDIA. Đặt GZ_USE_IGPU=1 để chạy lại trên Intel nếu cần.
+if [ "${GZ_USE_IGPU:-0}" != "1" ] && [ -r /usr/share/glvnd/egl_vendor.d/10_nvidia.json ]; then
+  export __NV_PRIME_RENDER_OFFLOAD=1
+  export __GLX_VENDOR_LIBRARY_NAME=nvidia
+  export __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/10_nvidia.json
+fi
+
 # Kiểm tra driver trước khi mở, để không phải đoán vì sao viewport đen.
 if command -v nvidia-smi >/dev/null 2>&1 && [ -r /proc/driver/nvidia/version ]; then
   # /proc/driver/nvidia.version = "NVRM version: NVIDIA UNIX x86_64 Kernel Module  580.178.04  Tue Jul ..."

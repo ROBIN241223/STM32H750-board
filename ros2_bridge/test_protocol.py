@@ -9,7 +9,6 @@ without requiring ROS2 or physical hardware.
 import json
 import sys
 import os
-import struct
 
 # Add bridge module to path
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), 'stm32_bridge'))
@@ -236,14 +235,16 @@ def test_ota_protocol_flow():
     # Step 3: VERIFY
     verify_cmd = {"t": "o", "cmd": "verify"}
     verify_line = json.dumps(verify_cmd, separators=(',', ':'))
+    assert verify_line == '{"t":"o","cmd":"verify"}'
     stm32_resp = {"t": "o", "s": "verified", "p": 0x12345678}
     assert stm32_resp.get('s') == 'verified'
-    print(f"  [PASS] OTA VERIFY")
+    print("  [PASS] OTA VERIFY")
 
     # Step 4: REBOOT
     reboot_cmd = {"t": "o", "cmd": "reboot"}
     reboot_line = json.dumps(reboot_cmd, separators=(',', ':'))
-    print(f"  [PASS] OTA REBOOT")
+    assert reboot_line == '{"t":"o","cmd":"reboot"}'
+    print("  [PASS] OTA REBOOT")
 
     print(f"  [PASS] OTA protocol flow complete ({chunks} chunks sent)")
 

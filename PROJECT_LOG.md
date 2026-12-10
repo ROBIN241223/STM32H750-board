@@ -32,6 +32,78 @@ Blocker cần nhớ:
 - **Chưa hoàn thiện**: Có khung mã nguồn nhưng còn lỗi, thiếu tích hợp hoặc chưa kiểm thử.
 - **Chưa xác định**: Chưa có đủ bằng chứng để kết luận.
 
+## Mốc 10/12/2026 — Kiểm chứng PWM TIM2 bằng Renode
+
+### Đã làm và đã kiểm chứng
+
+- Sửa `US_TO_TICKS` trong `Core/Src/ros2_motor.c` để nhân bằng `uint64_t` trước khi chia, tránh tràn số 32-bit. Trong test, CCR1–4 lần lượt là `4000`, `5000`, `6000`, `8000`.
+- Bổ sung kiểm tra PWM riêng bằng Renode cho bốn ngõ TIM2 và các chân PA0, PA1, PA2, PB11; test giữ cửa sổ đo 5 giây, ghi clock/PSC/ARR/CCR và giữ nguyên ngưỡng duty ±1%.
+- Xác định sai lệch trong mô hình Renode: sau khi firmware cấu hình clock, bộ đếm TIM2 hiển thị 1.28 MHz nhưng các compare channel vẫn ở 4 MHz. Đây là hành vi clock không đồng bộ của model `STM32_Timer`, không phải sai lệch ở đường GPIO.
+- Thêm workaround chỉ trong `renode/test_gpio_pwm.robot`: sau khi firmware khởi động và emulator pause, đặt lại `sysbus.timer2 Frequency 240000000` để clock bộ đếm khớp với clock compare channel. Cập nhật `renode/README.md` mô tả đây là workaround mô phỏng; không thay đổi cấu hình motor hoặc ép firmware về 50 Hz.
+- Lần chạy cuối **PASS**. `GetClockSourceInfo` cho thấy TIM2 và cctimer1–4 đều 4 MHz; PSC=59, ARR=19999 cho PWM 200 Hz. Duty đo tại GPIO: PA0 `20.001%`, PA1 `25.020%`, PA2 `30.022%`, PB11 `40.026%` (mục tiêu lần lượt 20%, 25%, 30%, 40%).
+- `make` báo `Nothing to be done for 'all'`; lần chạy cuối không biên dịch lại firmware. Robot Framework báo đang dùng 6.1.1 trong khi runner yêu cầu 6.1 và có cảnh báo keyword deprecated, nhưng suite vẫn chạy thành công.
+- Đây là kết quả mô phỏng trên platform Renode nền H743/H7, không phải phép đo trên STM32H750 thật. Phiên kiểm tra không phát hiện board hoặc debugger kết nối; PWM phần cứng vẫn chưa được xác nhận.
+
+### Lệnh chuẩn bị môi trường và chạy lại
+
+Chạy từ thư mục gốc `/home/duc/Documents/STM32H750-board`. Chỉ tạo `.venv` ở lần thiết lập đầu tiên; nếu đã có thì bỏ qua bước tạo.
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install robotframework==6.1
+deactivate
+
+PATH="$PWD/.venv/bin:$PATH" python3 renode/test_gpio_pwm.py
+```
+
+Lệnh test gọi `make` cho image `RENODE_GPIO_PWM_TEST=1`, sau đó chạy `renode-test renode/test_gpio_pwm.robot`. Cần Renode, `renode-test`, `make` và ARM GNU toolchain có sẵn trên `PATH`.
+
+## Mốc 10/12/2026 — Tiếp tục nối QGC với Gazebo
+
+### Trạng thái hiện tại
+
+- Project có adapter MAVLink cho QGC tại `gazebo_sim/controller/qgc_mavlink.py` và launcher `gazebo_sim/run_qgc_sitl.sh`. Adapter gửi tới UDP `127.0.0.1:14550`; các module C của flight controller chạy dạng shared library trong Gazebo SIL, không chạy trên STM32 thật.
+- Lần gọi đầu khi prompt còn `(.venv)` thất bại ở import `gz.msgs` (`ModuleNotFoundError`). `.venv/pyvenv.cfg` xác nhận `include-system-site-packages = false`. Sau khi chạy bằng Python hệ thống (prompt không còn `(.venv)`), launcher đã khởi động được và import Gazebo thành công.
+- Log adapter xác nhận UDP `127.0.0.1:14550`, nhận heartbeat QGC `sysid 255` và gửi 10 tham số. MAVLink đã kết nối; điều này chưa chứng minh readiness hoặc mission đã chạy.
+- Đã xác định lỗi readiness ở mức giao thức: adapter trước đây đặt `MAV_SYS_STATUS_PREARM_CHECK` trong `onboard_control_sensors_health`, nhưng không đặt trong `onboard_control_sensors_enabled`. QGC chỉ nhận diện pre-arm report khi bit có trong trường enabled; nếu thiếu, QGC fallback sang kiểm tra cảm biến và trạng thái setup của autopilot plugin. Adapter giả lập chỉ cung cấp một phần tham số nên fallback này có thể giữ **Not Ready**. QGC cũng có thể chặn riêng bởi checklist chưa hoàn tất.
+- Đã sửa `SYS_STATUS` của SIL để đặt pre-arm bit nhất quán trong cả present/enabled/health. Đây là báo readiness của mô phỏng, không phải kiểm tra an toàn trên board thật. Thay đổi chưa được chạy lại để xác nhận.
+- Đã thêm log `COMMAND_LONG` gồm command ID, target, params và ACK để xác định các yêu cầu QGC trong lần chạy kế tiếp. Cũng đã thêm phản hồi `MISSION_COUNT=0` cho `MISSION_REQUEST_LIST` khi phiên chưa lưu mission; phần này chưa được xác nhận runtime.
+- Người dùng báo Gazebo GUI có cảnh báo SDF `gz_frame_id`, lỗi thiếu `MotorFailurePlugin` và EGL. Driver NVIDIA khớp userspace nhưng chưa có xác nhận trực tiếp rằng cửa sổ/model x500 đang chạy bình thường. Lần chạy adapter gần nhất bắt đầu trước khi mở GUI, khác thứ tự yêu cầu trong launcher; cần khởi động lại adapter sau khi Gazebo sẵn sàng.
+- Adapter quảng bá heartbeat `MAV_AUTOPILOT_PX4` để tương thích một phần với QGC; đây không phải PX4 thật. Không có board/debug probe kết nối; toàn bộ đường này là workstation SIL, chưa xác minh trên STM32H750 thật.
+
+### Các bước tiếp theo
+
+1. Xác nhận Gazebo GUI đang mở và model x500 xuất hiện; giữ terminal Gazebo chạy.
+2. Dừng adapter cũ bằng `Ctrl+C`, rồi kiểm tra cú pháp và khởi động adapter mới sau Gazebo:
+
+   ```bash
+   python3 -m py_compile gazebo_sim/controller/qgc_mavlink.py
+   bash gazebo_sim/run_qgc_sitl.sh
+   ```
+
+3. Xem log `QGC COMMAND_LONG id=... params=... ACK=...`; yêu cầu mission ban đầu cần được trả lời bằng `QGC requested mission list; no mission is stored yet`.
+4. Nếu vẫn **Not Ready**, bấm Flight Status ở góc trên trái QGC để xem Arming Check/Vehicle Messages. Gửi nguyên văn các lỗi; chưa force-arm hoặc start mission trước khi hiểu trạng thái.
+
+### Lệnh chạy lại QGC/Gazebo — 10/12/2026
+
+Chạy Python hệ thống, không để `(.venv)` active. Mở Gazebo GUI trước trong terminal thứ nhất và giữ terminal này chạy:
+
+```bash
+cd /home/duc/Documents/STM32H750-board
+bash gazebo_sim/run_gazebo_gui.sh
+```
+
+Sau khi cửa sổ Gazebo và model x500 đã sẵn sàng, dùng terminal thứ hai để kiểm tra cú pháp adapter rồi khởi động QGC MAVLink endpoint:
+
+```bash
+cd /home/duc/Documents/STM32H750-board
+python3 -m py_compile gazebo_sim/controller/qgc_mavlink.py
+bash gazebo_sim/run_qgc_sitl.sh
+```
+
+Nếu adapter cũ còn chạy, dừng bằng `Ctrl+C` trước khi khởi động lại. QGC kết nối qua UDP `127.0.0.1:14550`. Nếu vẫn báo **Not Ready**, mở Flight Status để xem checklist/preflight messages; không force-arm khi chưa rõ trạng thái.
+
 ## Nhật ký ban đầu
 
 ### Đã triển khai trong mã nguồn
@@ -1628,3 +1700,280 @@ git config (theo nguyên tắc không tự ý đổi config của user) — dùn
    do gyro mang, heading lấy từ nam châm), nên đây không phải gian lận, nhưng cũng **không
    phải bằng chứng rằng estimator tự lo được trên phần cứng thật**: xe thật phải lấy câu trả
    lời đó từ GPS, và còn cần EKF thật. Đã ghi rõ điều này trong cả README lẫn nhật ký này.
+
+## Nhật ký phiên 09/12/2026 — Mission upload qua ROS2 và cập nhật công cụ phân tích
+
+### Các thay đổi đã thực hiện
+
+- Bổ sung API mission staging trong `flight_controller`:
+  `FC_Mission_Begin`, `FC_Mission_Add`, `FC_Mission_Commit`,
+  `FC_Mission_StartCommand` và `FC_Mission_Abort`.
+- Tích hợp mission đã commit vào vòng `FC_Task`: firmware C cập nhật position
+  setpoint từ `FC_Mission_Update` khi mission đang active.
+- Mở rộng ROS2 protocol với message `MSG_TYPE_CMD_MISSION`:
+  hỗ trợ các thao tác `begin`, `item`, `commit`, `start` và `abort`.
+- Thêm parser JSON cho mission:
+  `count`, `seq`, `cmd`, `p1`, `p2`, `p3`, `p4`, `x`, `y`, `z`.
+- Thêm ACK commit mission dạng `{"t":"mi_ack","ok":1/0}`.
+- Cập nhật ROS2 bridge để nhận mission và chuyển đổi MISSION_ITEM giữa
+  QGroundControl/MAVLink và JSON UART.
+- Cập nhật MAVLink UDP/Mission handling trong
+  `ros2_bridge/stm32_bridge/bridge_node.py`.
+- Cập nhật package, launcher và setup script của `stm32_bridge`.
+- Cập nhật Gazebo SITL controller và tài liệu mô phỏng.
+- Cập nhật công cụ `tools/analyze_flight.py` để phân tích dữ liệu bay mới.
+- Bổ sung helper chạy SITL bằng QGroundControl:
+  `gazebo_sim/controller/qgc_mavlink.py` và
+  `gazebo_sim/run_qgc_sitl.sh`.
+
+### Các file đang thay đổi trong worktree
+
+| Nhóm | File |
+|---|---|
+| Flight controller | `Core/Inc/flight_controller.h`, `Core/Src/flight_controller.c` |
+| ROS2 protocol | `Core/Inc/ros2_comm.h`, `Core/Src/ros2_comm.c` |
+| Gazebo | `gazebo_sim/README.md`, `gazebo_sim/controller/px4_x500.py` |
+| ROS2 bridge | `ros2_bridge/README.md`, `ros2_bridge/package.xml`, `ros2_bridge/setup.sh`, `ros2_bridge/launch/bridge.launch.py`, `ros2_bridge/stm32_bridge/bridge_node.py` |
+| Tools | `tools/analyze_flight.py` |
+| QGC SITL mới | `gazebo_sim/controller/qgc_mavlink.py`, `gazebo_sim/run_qgc_sitl.sh` |
+
+### Những điều đã làm được trong ngày
+
+- Xây xong luồng mission upload ở tầng firmware:
+  bắt đầu mission, thêm từng item theo thứ tự, commit toàn bộ, start/abort.
+- Thêm luồng gửi mission qua ROS2 UART thay vì chỉ chạy mission hardcode trong
+  Gazebo.
+- Tạo đường integration MAVLink UDP -> ROS2 bridge -> STM32 mission protocol.
+- Cập nhật tài liệu cách chạy bridge và Gazebo/QGroundControl SITL.
+- Cập nhật công cụ đọc/đánh giá log bay.
+- Sheet tổng hợp dự án: `PROJECT_ACCOMPLISHMENTS.xlsx`.
+
+### Trạng thái kiểm chứng
+
+- Firmware chưa được build lại sau đợt thay đổi mission 09/12/2026.
+- ROS2 bridge chưa được chạy end-to-end trên Raspberry Pi/serial thật.
+- Mission upload chưa được xác nhận bằng phần cứng STM32H750.
+- Gazebo controller và QGC SITL mới cần chạy lại sau khi thay đổi.
+
+## Bản ghi tổng kết dự án — 09/12/2026
+
+Workbook tổng hợp toàn bộ phạm vi đã làm: `PROJECT_ACCOMPLISHMENTS.xlsx`.
+
+### Đã hoàn thành và có bằng chứng
+
+| Lĩnh vực | Kết quả |
+|---|---|
+| Firmware STM32H750 | Make sạch, không warning; firmware ELF/BIN/HEX đã tạo |
+| Flight stack | Estimator, attitude, rate, mixer, position, land, guard, mission, scheduler, uORB, param |
+| Navigation | GPS gate/NED, compass calibration, NMEA GGA/RMC, UBX NAV-PVT |
+| IMU | Driver ICM-42688, soft reset handshake, dual-bus SPI adapter, fake-bus host test |
+| ROS2 | Bridge UART2 JSON/CRC16, ROS topics, MAVLink/mission UDP |
+| Gazebo SIL | Firmware C chạy qua ctypes; takeoff/hover/waypoint/loiter/RTL/land |
+| OTA | Dual-bank layout, CRC32, boot counter rollback |
+| Logging | SD logger và công cụ phân tích flight CSV |
+| Renode | Platform description và ELF register smoke test |
+| Host test | `test_fc_math` và `test_fc_nav` đều kết thúc `ALL TESTS PASSED` |
+
+### Kết quả bay Gazebo nổi bật
+
+- Mission TAKEOFF -> WAYPOINT -> RTL -> LAND: touchdown `z = -0.013 m`, không
+  STAB/RECOVER/teleport.
+- Mission LOITER bán kính 6 m -> RTL -> LAND: vòng tròn trung bình `5.36 m`,
+  touchdown lệch nền `8 mm`, không guard hoặc teleport.
+- Hai suite host đều pass dưới `gcc -Wall -Wextra`.
+
+### Chưa phải bằng chứng flight-ready
+
+- Chưa bay bằng phần cứng thật với motor/ESC/IMU/GPS/compass.
+- Chưa nối SPI1/SPI2 ICM-42688 thật với HAL; host test mới dùng fake SPI bus.
+- Chưa nối GPS/compass/baro/navsat vào sensor pipeline thực hoặc Gazebo.
+- Chưa có EKF2/full EKF và arming/mode manager kiểu commander hoàn thiện.
+- ROS 2 Gazebo launch còn có topic `/quadcopter/*` stale, cần đổi sang `/x500/*`.
+- Log bay CSV đang bị ignore và chưa nằm trong git.
+
+## Nhật ký làm việc — 10/12/2026: mô phỏng STM32H750 với Renode
+
+Hôm nay tiếp tục phần mô phỏng kết nối serial cho STM32H750. Môi trường đã có
+Renode 1.17.1 và .NET 10. Bản mô phỏng dùng platform STM32H743 có sẵn của Renode,
+bổ sung vùng QSPI tại `0x90000000` và vùng AXI matrix mà startup H750 truy cập.
+
+Trong lúc chạy firmware đã tìm ra cấu hình MPU chặn thực thi từ QSPI, dù ELF được
+link và khởi chạy tại vùng này. Đã thêm MPU region chỉ đọc, cho phép thực thi trên
+8 MB QSPI. Cấu hình board cũng được sửa để không khai báo trùng PWR, DBGMCU và
+flash nội bộ đã có trong platform H7.
+
+Đã tạo build riêng `build-renode/` với `RENODE_SIMULATION`. Build này khởi động
+USART1 debug và USART2 ROS2, rồi phát heartbeat và sensor JSON mẫu; các giá trị
+này là dữ liệu giả lập, không phải số đo cảm biến thật. Đã sửa định dạng sensor
+JSON để hoạt động với `newlib-nano` mà không cần bật printf float. Đồng thời bổ
+sung IRQ handler và NVIC cho USART1/USART2 để bật đường nhận UART.
+
+Đã thêm lệnh chạy và smoke test: `renode/run_h750_serial.sh`,
+`renode/run_h750_serial_live.sh`, `renode/test_sim.py` cùng các kịch bản `.resc`.
+Smoke test xác nhận USART1 phát thông báo khởi động; USART2 phát heartbeat và
+sensor JSON hợp lệ. Chế độ live mở USART2 trên TCP localhost cổng 5760. Đã kết
+nối client và đọc được heartbeat/sensor JSON từ firmware giả lập.
+
+Kiểm chứng trong phiên:
+
+- `make -j4`: build firmware STM32H750 thành công.
+- `python3 renode/test_sim.py`: pass, kiểm tra USART1 và JSON trên USART2.
+- `python3 ros2_bridge/test_protocol.py`: pass 8/8 nhóm kiểm tra.
+- Kết nối TCP live: đã xác nhận chiều phát USART2. Đã gửi frame thử vào socket;
+  bộ đếm RX tăng nhưng chưa thấy xác nhận parser trên USART1, và dữ liệu đọc lại
+  từ buffer chưa khớp. Vì vậy chiều nhận và xử lý JSON qua live socket chưa được
+  xác nhận end-to-end.
+
+Phiên live Renode đã dừng. Việc cần làm tiếp theo là kiểm tra byte nhận từ socket
+qua USART2, xác nhận callback/parser xử lý đúng frame rồi mới kết luận giao tiếp
+hai chiều hoạt động. Mô phỏng hiện chỉ tập trung vào UART; camera, SD card, cảm
+biến, motor và luồng bay FreeRTOS đầy đủ chưa được mô phỏng. Mission circle qua
+QGroundControl cũng chưa được chạy xác nhận; xem các bước còn lại ở ghi chú QGC
+phía trên.
+
+## Nhật ký phiên 11/12/2026 — Mission QGC trong Gazebo, tránh vật cản và lập lại quỹ đạo trên drone
+
+### Đã triển khai
+
+- `fc_mission.c`: điểm tham chiếu (carrot) chạy theo `cruise_speed`/`acc_xy` như
+  `MPC_XY_CRUISE`, có leash; LAND bay tới điểm rồi mới hạ; loiter bán kính chính xác,
+  dấu bán kính = chiều quay (âm = CCW); hàm sửa mission khi bay (`Insert`, `Remove`,
+  `Truncate`, `Pause`, `RestartLeg`) và `revision`.
+- `fc_planner.c` (mới): bản đồ lưới 160×160 ô 0,5 m (±40 m) có phình vật cản, A* 8 hướng,
+  làm mượt line-of-sight. `fc_avoid.c` (mới): kiểm tra đường tới đích, chèn waypoint vòng
+  (cờ DETOUR), dừng giữ vị trí khi không có đường, xử lý lựa chọn 1 bay tiếp / 2 hạ cánh
+  tại chỗ / 3 về điểm đầu chặng / 4 về Home.
+- `fc_estimator.c`: không học gyro bias khi đang bay (`in_air`). Đây là nguyên nhân roll
+  lệch tới 20° và yaw trôi khi hover lâu trong SIL.
+- SIL (`gazebo_sim/controller`): `lidar_sim.py` là lidar 2D 360° **mô phỏng**
+  (ray-cast vào hình học model trong Gazebo, truy vấn ở tiến trình riêng để không chặn
+  vòng điều khiển); vận tốc lấy từ pose theo sim time; bản đồ gắn với tầng bay.
+- `qgc_mavlink.py`: MAVLink 2; mission_id kiểu PX4 (CRC32) trong MISSION_CURRENT /
+  MISSION_COUNT / MISSION_ACK để QGC tự tải lại quỹ đạo mới; OBSTACLE_DISTANCE; khi bị
+  chặn chuyển AUTO.LOITER và gửi STATUSTEXT CRITICAL; nhận lựa chọn qua
+  MAV_CMD_USER_1 (31010, nút trong `missions/DroneDecision.json`) hoặc nút Land/RTL/Mission
+  của QGC.
+- `gazebo_sim/missions/`: `make_plan.py`, `gcs_emulator.py` (thay QGC để kiểm thử tự động,
+  có thả tường giữa chuyến bay và trả lời câu hỏi), `check_track.py` (chấm từng chặng theo
+  quỹ đạo đang có hiệu lực, khoảng cách tới vật cản).
+
+### Đã kiểm chứng (Gazebo SIL, cảm biến và vật cản là mô phỏng)
+
+- Unit test C: `ALL TESTS PASSED`; firmware `make` build sạch (fc_planner/fc_avoid chưa
+  được gọi trong `flight_controller.c` nên chưa nằm trong ELF; khi tích hợp cần ~260 KB
+  AXI SRAM, vẫn vừa 512 KB).
+- `square_circle.plan` (TAKEOFF, 2 WP, LOITER 1 vòng r=8 CCW, RTL): BAY DUNG MISSION,
+  lệch đường tối đa 1,07 m, |r−R| tối đa 1,13 m, đúng chiều CCW 1 vòng; avoid bật mà
+  không sinh replan sai.
+- `straight.plan` + tường cao 10 m thả ở N=15 sau cất cánh: drone tự vòng qua mép tường,
+  tới (30,0), RTL cũng tự vòng; khoảng cách gần nhất tới tường 1,35 m; mỗi quỹ đạo mới
+  được GCS tải lại qua mission_id.
+- `straight.plan` + vật cản đè lên điểm đích: drone dừng, hỏi 1–4; chọn 3 → về điểm đầu
+  chặng và hỏi lại; chọn 4 → RTL, hạ cánh, disarm.
+
+### Chưa kiểm chứng
+
+- Luồng trên với ứng dụng QGC thật (đã kết nối, chờ chạy bằng tay và lưu .tlog).
+- Gió/nhiễu ngoài: world chưa có plugin gió.
+- Trên phần cứng: chưa có cảm biến khoảng cách; không phải bằng chứng flight-ready.
+
+## Nhật ký phiên 11/12/2026 (tiếp) — QGC thật, MAVLink Console, camera + lidar Gazebo, Hybrid A*
+
+### Đã triển khai
+
+- **Takeoff từ QGC** (`MAV_CMD_NAV_TAKEOFF`): trước đây drone trả "command not supported".
+  Giờ: TAKEOFF → lên độ cao QGC yêu cầu (1–30 m) → Hold. Từ Hold có thể Land, RTL,
+  Start Mission hoặc "Go here".
+- **Go here** (`MAV_CMD_DO_REPOSITION`, COMMAND_INT): chỉ nhận khi đang bay; drone bay tới
+  điểm đó **qua bộ né vật cản** rồi Hold.
+- **Không cho disarm khi đang bay** (như PX4): QGC nhận DENIED + STATUSTEXT; vẫn cho
+  disarm ép buộc (param2 = 21196). Lý do: trong phiên, bấm Disarm ở 3 m làm drone rơi.
+- **Preflight check**: ARM bị từ chối khi Gazebo tạm dừng / không có pose (trước đó
+  drone "armed" nhưng đứng im vì Gazebo pause).
+- **Fence / Rally**: QGC upload kế hoạch rỗng sau mission; ACK đúng `mission_type` (trước
+  trả sai loại → QGC thử lại liên tục), CLEAR_ALL của fence/rally không xoá mission.
+- **MAVLink Console** của QGC (`SERIAL_CONTROL`): shell `h750>` trong `sim_shell.py` với
+  `help, version, status, arm, disarm, takeoff [alt], land, rtl, mode mission|hold,
+  show attitude|position|sensors|motors|mission|obstacles, param show|set, mission, avoid`.
+  Dữ liệu đọc từ trạng thái sống của bộ điều khiển C (5 Hz).
+- **Tham số QGC đổi tên** sang tiền tố riêng `FC_*` (`FC_XY_CRUISE`, `FC_ACC_XY_MAX`,
+  `FC_POS_XY_P`, `FC_POS_Z_P`, `FC_LOITER_RATE`, `FC_CLIMB_RATE`, `FC_DESC_RATE`).
+- **Model `x500_nav`** (`gazebo_sim/models/x500_nav`): x500 + `gpu_lidar` 2D 360 tia,
+  0,35–15 m, 10 Hz → `/x500/lidar/scan`; camera trước 640×480, FOV 90°, 15 Hz, chúc 10° →
+  `/x500/camera/image`. Cả hai là cảm biến **mô phỏng** do Gazebo render.
+- **World `obstacle_course`** (`gazebo_sim/worlds/obstacle_course.world.sdf`, 35 vật cản,
+  cùng tên world `quadcopter_world`): tòa nhà chắn tuyến 30 m Bắc + dãy nhà, 2 cột trên
+  chặng 20 N, tháp 18 m giữa vòng loiter, rừng cây phía Đông-Nam, tường có cửa phía Tây,
+  thùng thấp 1,2 m gần Home (bay qua ở 5 m). `run_gazebo.sh` chọn world bằng `GZ_WORLD`.
+- `lidar_sim.py`: lớp `GzLidar` đọc lidar thật của Gazebo, gộp về 72 tia FRD, lọc median
+  3 tia (Gazebo render sai đúng 1 tia ở ranh giới cube-map 45°/135°/225°/315° — một tia
+  như vậy đã làm drone báo "không có đường về Home"), bỏ điểm chạm đất khi drone nghiêng
+  (dùng roll/pitch của estimator). Không có lidar Gazebo → tự quay về ray-cast cũ.
+- **Hybrid A*** thay A* lưới trong `fc_planner.c`: trạng thái (N, E, hướng) với 16 ngăn
+  hướng; mở rộng bằng cung 1 m có độ cong {0, ±1/2R, ±1/R}, R = 2,5 m, cộng xoay tại chỗ
+  45° có phạt (multicopter làm được); heuristic = max(Euclid, Dijkstra 2D trên bản đồ đã
+  phình); analytic expansion cung + thẳng tới đích; đường ra rút gọn thành waypoint lệch
+  ≤ 0,3 m khỏi quỹ đạo. API mới `FC_Planner_Plan(n0, e0, yaw0, n1, e1, ...)`.
+  Bộ nhớ tĩnh ~380 KB (trước ~260–330 KB), vẫn phải đặt trong AXI SRAM.
+- Khoá "một bộ điều khiển" tính theo `GZ_PARTITION` (chạy thử headless song song với
+  Gazebo GUI được). Ctrl-C thoát sạch; tiến trình con lidar thoát êm khi bộ điều khiển tắt.
+- Adapter không còn crash khi nhận `DO_SET_MODE` sai định dạng (trả DENIED).
+
+### Đã kiểm chứng (Gazebo SIL; cảm biến, vật cản là mô phỏng)
+
+- QGC thật: upload mission, Takeoff → Hold → Land/RTL, các lệnh MAVLink Console
+  (`commander takeoff 3`, `commander arm`, `ver all`, `commander land`) đi tới firmware và
+  trả lời; QGC hiển thị STATUSTEXT, đổi chế độ, "Mission finished, landed and disarmed".
+- Console qua client tự động: mọi lệnh trả dữ liệu (IMU mô phỏng accel −9,79 m/s²,
+  z = −3,00 m khi Hold, động cơ ~770 rad/s), takeoff/arm/land qua console bay thật.
+- Unit test C (gồm Hybrid A*: mũi hướng vào tường và mũi quay ngược 180° đều vòng qua đầu
+  tường, khoảng cách ≥ 7 m ở mép 6 m + 1,5 m): `ALL TESTS PASSED`. Lập kế hoạch ~2,3 ms
+  trên PC. Firmware `make` build sạch.
+- `obstacle_course` + `gpu_lidar` + Hybrid A*, mission `straight` (0 → 30 m Bắc → RTL):
+  phát hiện tòa nhà, vòng qua, tới đích, RTL vòng lại, hạ cánh tại Home —
+  `check_track.py`: BAY DUNG MISSION.
+- Go here tới N 24 (sau tòa nhà): vòng qua phía Đông, tới (24,1; −0,1) và Hold; Disarm
+  giữa chừng bị từ chối; Land được chấp nhận.
+
+### Chưa kiểm chứng / còn tồn tại
+
+- Lập lại quỹ đạo quá dày (55 lần/chuyến, có lúc 0,2 s một lần) khi lidar thấy thêm
+  mép vật cản; QGC chỉ nhận ≤ 1 lần/giây. Cần thêm trễ/ngưỡng (hysteresis).
+- Gazebo GUI của người dùng vẫn chạy world cũ: chưa bay world vật cản bằng QGC thật.
+- fc_planner/fc_avoid chưa được gọi trong firmware thật; không phải bằng chứng flight-ready.
+
+### Câu lệnh chạy (từ thư mục gốc dự án)
+
+```bash
+# 1. Gazebo GUI với world vật cản + drone có lidar/camera
+GZ_WORLD=obstacle_course bash gazebo_sim/run_gazebo_gui.sh
+#    (world cũ: bỏ GZ_WORLD).  Trong GUI: menu ⋮ → "Visualize Lidar" (topic /x500/lidar/scan)
+#    và "Image Display" (topic /x500/camera/image) để xem tia lidar và hình camera.
+
+# 2. Build thư viện firmware C cho SIL (sau mỗi lần sửa Core/Src/fc_*.c)
+gcc -std=c11 -O2 -shared -fPIC -Wall -Wextra -ICore/Inc Core/Src/fc_*.c -lm \
+    -o gazebo_sim/controller/build/px4_ctl.so
+
+# 3. Bộ điều khiển + cầu MAVLink cho QGC (UDP 14550, terminal thứ hai)
+bash gazebo_sim/run_qgc_sitl.sh
+#    Mở QGroundControl: tự kết nối UDP 14550. Plan → Upload → Start Mission,
+#    hoặc Takeoff / Go here / Land / RTL; Analyze Tools → MAVLink Console: gõ help.
+
+# 4. Kiểm thử tự động không cần QGC (thay QGC bằng gcs_emulator)
+GZ_QGC=1 GZ_QGC_UDP_PORT=14551 python3 -u gazebo_sim/controller/px4_x500.py 3 180 0.3 0.3 qgc &
+python3 gazebo_sim/missions/gcs_emulator.py gazebo_sim/missions/straight.plan 14551
+#    tuỳ chọn: --wall N,E,LEN,THICK,H@SEQ (thả tường), --decide 3,4 (trả lời 1–4)
+python3 gazebo_sim/missions/check_track.py        # chấm log bay mới nhất
+
+# 5. Headless (không GUI) trên partition riêng, song song với Gazebo GUI
+GZ_PARTITION=nav_test GZ_SIM_RESOURCE_PATH=$PWD/gazebo_sim/models \
+  GZ_SIM_SYSTEM_PLUGIN_PATH=$PWD/gazebo_sim/imu_plugin \
+  gz sim -s -r --headless-rendering gazebo_sim/worlds/obstacle_course.world.sdf
+
+# 6. Unit test C
+gcc -std=c11 -Wall -Wextra -ICore/Inc tests/test_fc_math.c Core/Src/fc_*.c \
+    Core/Src/imu_icm42688.c Core/Src/imu_port_spi.c -lm -o /tmp/test_fc_math && /tmp/test_fc_math
+```
+
+`run_qgc_sitl.sh` cần pymavlink (`pip install pymavlink`); trên máy này dùng bản trong
+`/tmp/pymavlink-runtime`, script tự thêm vào PYTHONPATH nếu thư mục đó tồn tại.

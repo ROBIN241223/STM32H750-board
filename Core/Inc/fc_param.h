@@ -13,6 +13,7 @@
 #include "fc_gps.h"
 #include "fc_compass.h"
 
+
 /* Minimal PX4-style parameter server.
  *
  * Mirrors the PX4 param module semantics: every tunable is a named parameter
@@ -47,6 +48,10 @@ typedef struct {
     fc_param_val_t default_value;
 } fc_param_def_t;
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 void FC_Param_Init(void);
 void FC_Param_ResetAll(void);
 uint32_t FC_Param_Count(void);
@@ -65,5 +70,9 @@ void FC_Param_Apply(fc_attitude_config_t *att_cfg, fc_rate_config_t *rate_cfg,
                     fc_position_config_t *pos_cfg, fc_land_config_t *land_cfg,
                     fc_guard_config_t *guard_cfg, fc_mixer_config_t *mix_cfg,
                     fc_gps_config_t *gps_cfg, fc_compass_config_t *cmp_cfg);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

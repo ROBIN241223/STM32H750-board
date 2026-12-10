@@ -1,0 +1,11 @@
+:name: STM32H750 live USART2 socket simulation
+
+mach create
+machine LoadPlatformDescription @renode/stm32h750_board.repl
+sysbus LoadELF @build-renode/STM32H750.elf
+cpu VectorTableOffset 0x90000000
+
+showAnalyzer sysbus.usart1
+emulation CreateServerSocketTerminal 5760 "ros2Host" false
+connector Connect sysbus.usart2 ros2Host
+start

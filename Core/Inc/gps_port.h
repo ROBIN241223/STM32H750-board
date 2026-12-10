@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include "fc_gps.h"
 
+
 typedef enum {
     GPS_PORT_OK = 0,
     GPS_PORT_NO_DATA,
@@ -24,6 +25,10 @@ typedef struct {
  * from a receiver that is not fitted" as a successful read and hand the caller
  * a stale sample. */
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* Port that never produces a fix, for boards without a receiver wired up. */
 void GPS_Port_Null_Init(gps_port_t *port);
 
@@ -34,5 +39,9 @@ void GPS_Port_UartBind(gps_port_t *port);
 void GPS_Port_RxByte(uint8_t byte);   /* called from the ISR */
 void GPS_Port_UartRearm(void);        /* called after a UART error */
 uint32_t GPS_Port_UartOverruns(void);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

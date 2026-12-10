@@ -1,0 +1,13 @@
+:name: STM32H750 USART1/USART2 serial smoke simulation
+
+mach create
+machine LoadPlatformDescription @renode/stm32h750_board.repl
+sysbus LoadELF @build-renode/STM32H750.elf
+cpu VectorTableOffset 0x90000000
+
+showAnalyzer sysbus.usart1
+showAnalyzer sysbus.usart2
+
+# Show startup diagnostics and one simulated sensor/status report.
+emulation RunFor "0.01"
+quit

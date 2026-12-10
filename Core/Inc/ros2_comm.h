@@ -12,6 +12,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+
 /* ===========================================================================
  * CONFIGURATION
  * =========================================================================== */
@@ -39,6 +40,7 @@ typedef enum {
     MSG_TYPE_CMD_SDLOG,     /* {"t":"l",...} Pi -> STM32 */
     MSG_TYPE_CMD_OTA,       /* {"t":"o",...} Pi -> STM32 */
     MSG_TYPE_CMD_REQUEST,   /* {"t":"r",...} Pi -> STM32 */
+    MSG_TYPE_CMD_MISSION,
 } ros2_msg_type_t;
 
 /* ===========================================================================
@@ -97,6 +99,15 @@ typedef struct {
 } ros2_ota_msg_t;
 
 typedef struct {
+    uint8_t op; /* 0=begin, 1=item, 2=start, 3=abort */
+    uint32_t count;
+    uint32_t seq;
+    uint32_t cmd;
+    float p1, p2, p3, p4;
+    float x, y, z;
+} ros2_mission_msg_t;
+
+typedef struct {
     ros2_msg_type_t type;
     union {
         ros2_motor_msg_t motor;
@@ -105,6 +116,7 @@ typedef struct {
         ros2_gpio_msg_t gpio;
         ros2_sdlog_msg_t sdlog;
         ros2_ota_msg_t ota;
+        ros2_mission_msg_t mission;
     };
 } ros2_parsed_msg_t;
 
@@ -120,6 +132,10 @@ typedef struct {
 /* ===========================================================================
  * INITIALIZATION
  * =========================================================================== */
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 /**
  * @brief Initialize ROS2 communication on USART2
@@ -182,5 +198,9 @@ uint16_t ros2_crc16(const uint8_t *data, uint16_t len);
 
 void ROS2_UART_RxCpltCallback(UART_HandleTypeDef *huart);
 void ROS2_UART_ErrorCallback(UART_HandleTypeDef *huart);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* ROS2_COMM_H */

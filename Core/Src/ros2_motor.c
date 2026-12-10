@@ -35,7 +35,8 @@ static volatile uint32_t flight_output_tick = 0U;
 
 /* TIM2 tick rate: 240MHz / (Prescaler+1) = 240MHz/60 = 4MHz -> 0.25us per tick */
 #define TIM2_TICK_HZ        4000000
-#define US_TO_TICKS(us)     ((uint32_t)(us) * TIM2_TICK_HZ / 1000000)
+#define US_TO_TICKS(us) \
+    ((uint32_t)(((uint64_t)(us) * TIM2_TICK_HZ) / 1000000ULL))
 
 /* ===========================================================================
  * INITIALIZATION

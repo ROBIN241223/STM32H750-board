@@ -1,0 +1,34 @@
+{
+    "version": 1,
+    "fileType": "MavlinkActions",
+    "actions": [
+        {
+            "label": "1. Bay tiep (thu lai)",
+            "description": "Tiep tuc mission: drone thu lap lai quy dao toi dich",
+            "mavCmd": 31010,
+            "compId": 1,
+            "param1": 1
+        },
+        {
+            "label": "2. Ha canh tai cho",
+            "description": "Ha canh ngay tai vi tri dang dung",
+            "mavCmd": 31010,
+            "compId": 1,
+            "param1": 2
+        },
+        {
+            "label": "3. Ve diem xuat phat chang truoc",
+            "description": "Bay nguoc lai theo duong da bay ve diem bat dau chang hien tai roi cho lenh",
+            "mavCmd": 31010,
+            "compId": 1,
+            "param1": 3
+        },
+        {
+            "label": "4. Ve Home",
+            "description": "Bay ve Home theo duong an toan va ha canh",
+            "mavCmd": 31010,
+            "compId": 1,
+            "param1": 4
+        }
+    ]
+}
