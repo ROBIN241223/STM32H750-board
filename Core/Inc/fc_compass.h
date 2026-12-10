@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+
 /* Magnetometer front end, split out of fc_estimator so calibration and
  * status live in one place instead of being implicit in the yaw fusion.
  *
@@ -55,6 +56,10 @@ typedef struct {
     uint32_t initialized;
 } fc_compass_state_t;
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 void FC_Compass_ConfigDefault(fc_compass_config_t *config);
 void FC_Compass_Init(fc_compass_config_t *config, fc_compass_state_t *state);
 
@@ -75,5 +80,9 @@ bool FC_Compass_Field(const fc_compass_state_t *state, float out_uT[3]);
 /* True when the field is usable: in range, enough spread seen and not a
  * zero/stuck sensor. */
 bool FC_Compass_IsValid(const fc_compass_state_t *state);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

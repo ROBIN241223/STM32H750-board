@@ -7,6 +7,7 @@
 #include "fc_param.h"
 #include "fc_gps.h"
 #include "fc_compass.h"
+#include "fc_mission.h"
 #include "gps_port.h"
 #include "FreeRTOS.h"
 #include "task.h"
@@ -40,6 +41,12 @@ static fc_health_t health;
 static bool position_mode;
 static TickType_t last_control_tick;
 static fc_sched_t control_sched;
+static fc_mission_config_t mission_config;
+static fc_mission_t mission;
+static fc_mission_item_t mission_staging[FC_MISSION_MAX_ITEMS];
+static uint32_t mission_staging_count;
+static uint32_t mission_staging_expected;
+static bool mission_start_requested;
 
 /* Latest state snapshot shared with the telemetry scheduler callbacks.      */
 typedef struct {
@@ -198,6 +205,10 @@ bool FC_Init(const imu_port_t *primary, const imu_port_t *secondary)
         GPS_Port_Null_Init(&gps_port);
     }
     FC_Position_ConfigDefault(&position_config);
+    FC_Mission_ConfigDefault(&mission_config);
+    FC_Mission_Init(&mission);
+    mission_staging_count = mission_staging_expected = 0U;
+    mission_start_requested = false;
     FC_Attitude_ConfigDefault(&attitude_config);
     FC_RateControl_ConfigDefault(&rate_config);
     FC_Mixer_ConfigDefault(&mixer_config);
@@ -255,8 +266,69 @@ void FC_PositionSetpoint_Update(const fc_position_setpoint_t *new_setpoint)
         return;
     }
     taskENTER_CRITICAL();
+    mission_start_requested = false;
     position_setpoint = *new_setpoint;
     position_mode = true;
+    taskEXIT_CRITICAL();
+}
+
+bool FC_Mission_Begin(uint32_t count)
+{
+    if ((count == 0U) || (count > FC_MISSION_MAX_ITEMS) || setpoint.armed) return false;
+    taskENTER_CRITICAL();
+    mission_staging_count = 0U;
+    mission_staging_expected = count;
+    mission_start_requested = false;
+    FC_Mission_Reset(&mission);
+    taskEXIT_CRITICAL();
+    return true;
+}
+
+bool FC_Mission_Add(uint32_t seq, const fc_mission_item_t *item)
+{
+    if ((item == NULL) || (seq >= mission_staging_expected) || setpoint.armed) return false;
+    taskENTER_CRITICAL();
+    if (seq != mission_staging_count) { taskEXIT_CRITICAL(); return false; }
+    mission_staging[seq] = *item;
+    mission_staging_count++;
+    taskEXIT_CRITICAL();
+    return true;
+}
+
+bool FC_Mission_Commit(void)
+{
+    if (setpoint.armed || mission_staging_expected == 0U ||
+        mission_staging_count != mission_staging_expected) return false;
+    taskENTER_CRITICAL();
+    FC_Mission_Reset(&mission);
+    for (uint32_t i = 0U; i < mission_staging_count; i++) {
+        const fc_mission_item_t *it = &mission_staging[i];
+        if (!FC_Mission_Append(&mission, it->cmd, it->p1, it->p2, it->p3,
+                               it->p4, it->x, it->y, it->z)) {
+            FC_Mission_Reset(&mission);
+            taskEXIT_CRITICAL();
+            return false;
+        }
+    }
+    taskEXIT_CRITICAL();
+    return true;
+}
+
+bool FC_Mission_StartCommand(void)
+{
+    if (FC_Mission_Count(&mission) == 0U) return false;
+    taskENTER_CRITICAL();
+    mission_start_requested = true;
+    taskEXIT_CRITICAL();
+    return true;
+}
+
+void FC_Mission_Abort(void)
+{
+    taskENTER_CRITICAL();
+    mission_start_requested = false;
+    position_mode = false;
+    FC_Mission_Reset(&mission);
     taskEXIT_CRITICAL();
 }
 
@@ -386,6 +458,8 @@ void FC_Task(void *argument)
         }
         selected_sample = &corrected_sample;
 
+        /* gyro bias is learned on the ground only (armed = motors may spin) */
+        FC_Estimator_SetInAir(&estimator_config, setpoint.armed);
         if (!FC_Estimator_Update(&estimator_config, &estimator_state, selected_sample)) {
             health.fault_flags = FC_FAULT_ESTIMATOR;
             health.estimator_ready = false;
@@ -407,6 +481,20 @@ void FC_Task(void *argument)
         last_control_tick = xTaskGetTickCount();
         if (!isfinite(dt) || (dt < 0.000125f) || (dt > 0.02f)) {
             dt = 0.002f;
+        }
+
+        if (mission_start_requested && (estimator_state.pos_valid != 0U)) {
+            if (FC_Mission_Start(&mission, &estimator_state)) {
+                mission_start_requested = false;
+            }
+        }
+
+        if (FC_Mission_Active(&mission)) {
+            fc_position_setpoint_t mission_sp;
+            if (FC_Mission_Update(&mission_config, &mission, &estimator_state, dt, &mission_sp)) {
+                position_setpoint = mission_sp;
+                position_mode = true;
+            }
         }
 
         {

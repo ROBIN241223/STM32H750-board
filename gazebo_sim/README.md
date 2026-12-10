@@ -57,6 +57,19 @@ module matches the userspace version before opening a window:
 bash /home/duc/Documents/STM32H750-board/gazebo_sim/run_gazebo_gui.sh
 ```
 
+### QGroundControl without the Raspberry Pi
+
+For a temporary workstation-only connection, run the helper after Gazebo is open:
+
+```bash
+bash /home/duc/Documents/STM32H750-board/gazebo_sim/run_qgc_sitl.sh
+```
+
+It sends a simulated MAVLink vehicle to QGC's local UDP port 14550. Upload a mission
+using `GLOBAL_RELATIVE_ALT`; supported NAV items are takeoff, waypoint, loiter
+turns/time, RTL and land (up to 32 items). Arm and start the mission from QGC. The
+same C mission navigator and controller run against Gazebo; no Pi or STM32 is used.
+
 The wrappers set `GZ_IP=127.0.0.1` and a shared `GZ_PARTITION` (`stm32_h750_sim`) so
 the local GUI can discover the local server even when multicast discovery is restricted
 by the network. The controller and any `gz topic` command must use the same partition:

@@ -9,6 +9,7 @@
 #include "main.h"
 #include <stdint.h>
 
+
 /* ===========================================================================
  * CONFIGURATION
  * =========================================================================== */
@@ -35,6 +36,10 @@ typedef struct {
  * FUNCTIONS
  * =========================================================================== */
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /**
  * @brief Initialize sensor module (ADC3 calibration)
  */
@@ -50,5 +55,9 @@ void ROS2_Sensor_Read(sensor_data_t *data);
  * @brief FreeRTOS task: reads sensors and sends to ROS2 at 50Hz
  */
 void ROS2_Sensor_Task(void *argument);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* ROS2_SENSOR_H */

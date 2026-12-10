@@ -18,6 +18,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+
 /* ===========================================================================
  * QSPI FLASH LAYOUT
  * =========================================================================== */
@@ -109,6 +110,10 @@ typedef struct {
  * FUNCTIONS
  * =========================================================================== */
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /**
  * @brief Initialize OTA module, read config from QSPI
  * @return true if QSPI flash detected and config valid
@@ -166,5 +171,9 @@ void OTA_Reboot(void);
  * @brief Mark current bank as valid (called after successful boot)
  */
 void OTA_MarkValid(void);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* OTA_UPDATE_H */

@@ -214,6 +214,36 @@ static bool parse_message(const char *json, ros2_parsed_msg_t *msg)
         msg->type = MSG_TYPE_CMD_REQUEST;
         return true;
     }
+    else if (strcmp(type_str, "mi") == 0) {
+        char op[12] = {0};
+        if (!json_get_string(json, "op", op, sizeof(op))) return false;
+        msg->type = MSG_TYPE_CMD_MISSION;
+        if (strcmp(op, "begin") == 0) {
+            msg->mission.op = 0U;
+            msg->mission.count = (uint32_t)json_get_int(json, "count", 0);
+            return msg->mission.count > 0U && msg->mission.count <= FC_MISSION_MAX_ITEMS;
+        }
+        if (strcmp(op, "item") == 0) {
+            msg->mission.op = 1U;
+            msg->mission.seq = (uint32_t)json_get_int(json, "seq", 0);
+            msg->mission.cmd = (uint32_t)json_get_int(json, "cmd", 0);
+            msg->mission.p1 = json_get_float(json, "p1", 0.0f);
+            msg->mission.p2 = json_get_float(json, "p2", 0.0f);
+            msg->mission.p3 = json_get_float(json, "p3", 0.0f);
+            msg->mission.p4 = json_get_float(json, "p4", NAN);
+            msg->mission.x = json_get_float(json, "x", 0.0f);
+            msg->mission.y = json_get_float(json, "y", 0.0f);
+            msg->mission.z = json_get_float(json, "z", 0.0f);
+            return isfinite(msg->mission.p1) && isfinite(msg->mission.p2) &&
+                   isfinite(msg->mission.p3) && isfinite(msg->mission.x) &&
+                   isfinite(msg->mission.y) && isfinite(msg->mission.z) &&
+                   (isfinite(msg->mission.p4) || isnan(msg->mission.p4));
+        }
+        if (strcmp(op, "commit") == 0) { msg->mission.op = 4U; return true; }
+        if (strcmp(op, "start") == 0) { msg->mission.op = 2U; return true; }
+        if (strcmp(op, "abort") == 0) { msg->mission.op = 3U; return true; }
+        return false;
+    }
 
     return false;
 }
@@ -323,6 +353,25 @@ uint32_t ROS2_Comm_Process(void)
                     /* TODO: on-demand sensor read */
                     break;
 
+                case MSG_TYPE_CMD_MISSION: {
+                    fc_mission_item_t item = {
+                        .cmd = msg.mission.cmd, .p1 = msg.mission.p1,
+                        .p2 = msg.mission.p2, .p3 = msg.mission.p3,
+                        .p4 = msg.mission.p4, .x = msg.mission.x,
+                        .y = msg.mission.y, .z = msg.mission.z
+                    };
+                    if (msg.mission.op == 0U) (void)FC_Mission_Begin(msg.mission.count);
+                    else if (msg.mission.op == 1U) (void)FC_Mission_Add(msg.mission.seq, &item);
+                    else if (msg.mission.op == 2U) (void)FC_Mission_StartCommand();
+                    else if (msg.mission.op == 4U) {
+                        const bool accepted = FC_Mission_Commit();
+                        ROS2_SendRaw(accepted ? "{\"t\":\"mi_ack\",\"ok\":1}" :
+                                                "{\"t\":\"mi_ack\",\"ok\":0}");
+                    }
+                    else FC_Mission_Abort();
+                    break;
+                }
+
                 default:
                     break;
             }
@@ -351,12 +400,23 @@ static void send_json(const char *json)
 
 void ROS2_SendSensorData(float adc[4], float vbat, float temp, uint32_t timestamp)
 {
+    /* newlib-nano omits printf float formatting unless the firmware is linked
+     * with the larger _printf_float implementation. Keep the wire JSON valid
+     * using integer formatting and fixed-point rounding instead. */
+    long adc0 = isfinite(adc[0]) ? (long)(adc[0] + (adc[0] >= 0.0f ? 0.5f : -0.5f)) : 0L;
+    long adc1 = isfinite(adc[1]) ? (long)(adc[1] + (adc[1] >= 0.0f ? 0.5f : -0.5f)) : 0L;
+    long adc2 = isfinite(adc[2]) ? (long)(adc[2] + (adc[2] >= 0.0f ? 0.5f : -0.5f)) : 0L;
+    long adc3 = isfinite(adc[3]) ? (long)(adc[3] + (adc[3] >= 0.0f ? 0.5f : -0.5f)) : 0L;
+    long vbat_int = isfinite(vbat) ? (long)(vbat + (vbat >= 0.0f ? 0.5f : -0.5f)) : 0L;
+    long temp_tenths = isfinite(temp) ? (long)(temp * 10.0f + (temp >= 0.0f ? 0.5f : -0.5f)) : 0L;
+    long temp_whole = temp_tenths / 10L;
+    long temp_fraction = labs(temp_tenths % 10L);
     char json[256];
     snprintf(json, sizeof(json),
-        "{\"t\":\"s\",\"ts\":%lu,\"a\":[%.0f,%.0f,%.0f,%.0f],\"v\":%.0f,\"tp\":%.1f}",
+        "{\"t\":\"s\",\"ts\":%lu,\"a\":[%ld,%ld,%ld,%ld],\"v\":%ld,\"tp\":%ld.%01ld}",
         (unsigned long)timestamp,
-        adc[0], adc[1], adc[2], adc[3],
-        vbat, temp);
+        adc0, adc1, adc2, adc3, vbat_int,
+        temp_whole, temp_fraction);
     send_json(json);
 }
 

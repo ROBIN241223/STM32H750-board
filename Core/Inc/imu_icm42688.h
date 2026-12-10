@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include "imu_port.h"
 
+
 typedef bool (*imu_spi_transfer_fn)(void *context, const uint8_t *tx, uint8_t *rx, size_t length);
 typedef void (*imu_chip_select_fn)(void *context, bool active);
 typedef void (*imu_delay_ms_fn)(void *context, uint32_t delay_ms);
@@ -40,10 +41,18 @@ typedef struct {
     bool ready;
 } imu_icm42688_t;
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 void ICM42688_ConfigDefault(imu_icm42688_t *device, const imu_spi_bus_t *bus);
 bool ICM42688_Init(imu_icm42688_t *device);
 imu_port_status_t ICM42688_ReadLatest(void *context, fc_imu_sample_t *sample);
 bool ICM42688_Healthy(void *context);
 void ICM42688_AsPort(imu_icm42688_t *device, imu_port_t *port);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

@@ -1,13 +1,14 @@
 # STM32 ROS2 Bridge
 
-ROS2 serial bridge package cho STM32H750 Flight Controller.
+ROS2 serial bridge package cho STM32H750 Flight Controller. Bridge có thể nhận
+mission MAVLink của QGroundControl qua UDP cổng 14550, rồi chuyển các NAV item
+hỗ trợ sang STM32 qua USART2 JSON.
 
 ## Cài đặt
 
 ```bash
 # Yêu cầu: ROS2 Jazzy (Ubuntu 24.04) trên Raspberry Pi 5
-sudo apt install ros-jazzy-desktop python3-pip
-pip3 install pyserial
+sudo apt install ros-jazzy-desktop python3-pip python3-serial python3-pymavlink
 
 # Build
 cd ~/stm32_ws/src
@@ -28,6 +29,14 @@ ros2 launch stm32_bridge bridge.launch.py serial_port:=/dev/ttyUSB0
 # Hoặc trực tiếp
 ros2 run stm32_bridge bridge_node.py --ros-args -p serial_port:=/dev/ttyUSB0
 ```
+
+Trong QGC, tạo UDP link tới địa chỉ IP Raspberry Pi, port `14550`. Bridge phát
+heartbeat MAVLink và nhận mission upload. Cấu hình bằng ROS parameters:
+`mavlink_udp_port:=14550 enable_mavlink:=true`.
+
+Mission hỗ trợ hiện tại: waypoint (16), loiter turns (18), loiter time (19),
+RTL (20), land (21), takeoff (22); tối đa 32 item. Với tọa độ global, bridge
+dùng item đầu tiên làm gốc cục bộ và chuyển độ cao relative-alt sang mét.
 
 ## ROS2 Topics
 

@@ -13,6 +13,7 @@
 #include <stdarg.h>
 #include <string.h>
 
+
 /* ===========================================================================
  * CONFIGURATION
  * =========================================================================== */
@@ -28,6 +29,10 @@
 /* ===========================================================================
  * EXPORTED FUNCTIONS
  * =========================================================================== */
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 /**
  * @brief Initialize debug UART interface
@@ -99,5 +104,9 @@ void Debug_RxByte(uint8_t byte);
  *        Called from merged HAL callback (ros2_comm.c)
  */
 void Debug_RearmRx(void);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* DEBUG_UART_H */

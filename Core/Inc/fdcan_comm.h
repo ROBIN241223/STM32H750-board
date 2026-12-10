@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+
 /* ===========================================================================
  * CONFIGURATION
  * =========================================================================== */
@@ -38,6 +39,10 @@ typedef struct {
 /* ===========================================================================
  * FUNCTIONS
  * =========================================================================== */
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 /**
  * @brief Initialize FDCAN2 with filter and start RX
@@ -79,5 +84,9 @@ void FDCAN_Comm_Task(void *argument);
  * @param msg TX message to enqueue
  */
 void FDCAN_Comm_EnqueueTx(fdcan_tx_msg_t *msg);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* FDCAN_COMM_H */

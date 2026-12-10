@@ -12,6 +12,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+
 /* ===========================================================================
  * ESC PWM CONFIGURATION
  * =========================================================================== */
@@ -51,6 +52,10 @@ typedef enum {
 /* ===========================================================================
  * FUNCTIONS
  * =========================================================================== */
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 /**
  * @brief Initialize motor control (start PWM, set to disarmed)
@@ -111,5 +116,9 @@ void ROS2_Motor_FlightDisarm(void);
 void ROS2_Motor_FlightFault(void);
 void ROS2_Motor_SubmitFlightOutput(const fc_motor_output_t *output);
 motor_owner_t ROS2_Motor_GetOwner(void);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* ROS2_MOTOR_H */

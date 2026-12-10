@@ -3,7 +3,6 @@
 Launch file for STM32 ROS2 Bridge
 """
 
-import os
 from launch import LaunchDescription
 from launch_ros.actions import Node
 from launch.actions import DeclareLaunchArgument
@@ -22,6 +21,10 @@ def generate_launch_description():
         default_value='115200',
         description='Baud rate for serial communication'
     )
+    mavlink_udp_port_arg = DeclareLaunchArgument(
+        'mavlink_udp_port', default_value='14550',
+        description='UDP port receiving MAVLink from QGroundControl'
+    )
 
     bridge_node = Node(
         package='stm32_bridge',
@@ -30,6 +33,8 @@ def generate_launch_description():
         parameters=[{
             'serial_port': LaunchConfiguration('serial_port'),
             'baud_rate': LaunchConfiguration('baud_rate'),
+            'mavlink_udp_port': LaunchConfiguration('mavlink_udp_port'),
+            'enable_mavlink': True,
         }],
         output='screen',
         remappings=[],
@@ -38,5 +43,6 @@ def generate_launch_description():
     return LaunchDescription([
         serial_port_arg,
         baud_rate_arg,
+        mavlink_udp_port_arg,
         bridge_node,
     ])

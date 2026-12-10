@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include "fc_gps.h"
 
+
 /* Byte-stream GNSS parser: turns NMEA sentences or u-blox UBX frames into
  * fc_gps_sample_t. Deliberately free of HAL so the exact code that will run on
  * the flight controller is the code the host tests exercise.
@@ -47,6 +48,10 @@ typedef struct {
     uint32_t initialized;
 } gps_parser_t;
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 void GPS_Parser_Init(gps_parser_t *parser);
 
 /* Feed one received byte. Returns true when this byte completed a sentence or
@@ -56,5 +61,9 @@ bool GPS_Parser_Feed(gps_parser_t *parser, uint8_t byte);
 
 /* Frames parsed but rejected by a checksum. */
 uint32_t GPS_Parser_ChecksumErrors(const gps_parser_t *parser);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

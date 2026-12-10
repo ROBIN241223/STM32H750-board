@@ -74,7 +74,7 @@ def main():
     parser.add_argument('--verify-only', action='store_true', help='Only verify, don\'t reboot')
     args = parser.parse_args()
 
-    print(f'=== STM32H750 OTA Firmware Updater ===')
+    print('=== STM32H750 OTA Firmware Updater ===')
     print(f'Firmware: {args.firmware}')
     print(f'Port: {args.port} @ {args.baud}')
     print()

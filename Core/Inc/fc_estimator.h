@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include "fc_types.h"
 
+
 typedef struct {
     float gravity_mps2;
     float accel_correction_gain;
@@ -38,11 +39,25 @@ typedef struct {
     /* Innovation gate on the at-rest tilt correction, radians. A reading that
      * disagrees with the gyro by more than this is rejected outright. */
     float tilt_gate_rad;
+    /* 1 while flying (motors spinning). The gyro bias is only learned on the
+     * ground, like PX4 EKF2 ZeroGyroUpdate: a hovering vehicle turning slowly
+     * passes every "at rest" test, and learning then absorbs a real rotation
+     * rate as bias, which the flight that follows integrates into tilt. */
+    uint32_t in_air;
 } fc_estimator_config_t;
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 void FC_Estimator_ConfigDefault(fc_estimator_config_t *config);
 void FC_Estimator_Init(fc_estimator_config_t *config, fc_estimator_state_t *state);
 bool FC_Estimator_Update(fc_estimator_config_t *config, fc_estimator_state_t *state, const fc_imu_sample_t *sample);
+void FC_Estimator_SetInAir(fc_estimator_config_t *config, bool in_air);
 void FC_Estimator_FeedPosition(fc_estimator_state_t *state, const float pos_ned[3], const float vel_ned[3]);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

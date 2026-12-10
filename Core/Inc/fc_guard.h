@@ -6,6 +6,7 @@
 #include "fc_attitude.h"
 #include "fc_rate.h"
 
+
 /* Phase E + A.1/A.3 (25/09/2026): attitude-instability watchdog moved from the
  * Python SIL into C.  Detection now mirrors PX4 FailureDetector:
  *  - roll and pitch are checked SEPARATELY (like FD_FAIL_R / FD_FAIL_P,
@@ -87,6 +88,10 @@ typedef struct {
 #define FC_GUARD_MODE_STAB   1U
 #define FC_GUARD_MODE_RECOVER 2U
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 void FC_Guard_ConfigDefault(fc_guard_config_t *config);
 void FC_Guard_Init(fc_guard_config_t *config, fc_guard_state_t *state,
                    fc_attitude_config_t *att_cfg, fc_rate_config_t *rate_cfg);
@@ -96,5 +101,9 @@ bool FC_Guard_Update(fc_guard_config_t *config, fc_guard_state_t *state,
                      float alt_m, float dt, fc_guard_out_t *out);
 void FC_Guard_Reset(fc_guard_config_t *config, fc_guard_state_t *state,
                     fc_attitude_config_t *att_cfg, fc_rate_config_t *rate_cfg);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

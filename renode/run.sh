@@ -1,12 +1,28 @@
 #!/bin/bash
 # Run STM32H750 simulation in Renode
 # Usage: ./renode/run.sh [script.resc]
+set -eu
 
-SCRIPT="${1:-renode/simulate.resc}"
+PROJECT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+SCRIPT="${1:-$PROJECT_DIR/renode/simulate.resc}"
+RENODE_BIN="${RENODE_BIN:-}"
+if [ -z "$RENODE_BIN" ]; then
+    RENODE_BIN="$(command -v renode || true)"
+fi
+if [ -z "$RENODE_BIN" ] && [ -x /tmp/simtools/runtime/renode ]; then
+    RENODE_BIN=/tmp/simtools/runtime/renode
+fi
 
-# Clear snap env vars to avoid libpthread conflict
-env -i PATH="/usr/bin:/bin:/usr/local/bin" \
-    HOME="$HOME" \
-    TERM="$TERM" \
-    LD_LIBRARY_PATH="/usr/lib/x86_64-linux-gnu" \
-    dotnet /opt/renode/bin/Renode.dll -e "include @$SCRIPT" 2>&1
+if [ -z "$RENODE_BIN" ] || [ ! -x "$RENODE_BIN" ]; then
+    echo "Renode executable not found. Install Renode or set RENODE_BIN." >&2
+    exit 127
+fi
+
+# Give Renode a writable user directory in restricted/container environments.
+RENODE_HOME="${RENODE_HOME:-${TMPDIR:-/tmp}/stm32h750-renode-home}"
+mkdir -p "$RENODE_HOME"
+export HOME="$RENODE_HOME"
+export XDG_CONFIG_HOME="$RENODE_HOME/.config"
+
+exec "$RENODE_BIN" --disable-gui --console --plain \
+    -e "include @$SCRIPT"

@@ -1,0 +1,4 @@
+using "stm32h750_board.repl"
+
+timer2:
+    frequency: 240_000_000

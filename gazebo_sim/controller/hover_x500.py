@@ -7,7 +7,7 @@
 # pose/info + imu and advertises the motor commands at ~30 Hz, so there is
 # no per-update process spawning (that was dropping/interleaving commands).
 
-import importlib, math, os, re, subprocess, sys, time
+import importlib, math, os, subprocess, sys, time
 
 os.environ.setdefault('GZ_PARTITION', 'stm32_h750_sim')
 os.environ.setdefault('GZ_IP', '127.0.0.1')

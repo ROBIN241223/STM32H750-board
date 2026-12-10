@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include "fc_types.h"
 
+
 typedef struct {
     float gain_pos[3];
     float gain_vel_p[3];
@@ -46,9 +47,17 @@ typedef struct {
     uint32_t valid;
 } fc_position_out_t;
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 void FC_Position_ConfigDefault(fc_position_config_t *config);
 void FC_Position_Reset(fc_position_config_t *config);
 bool FC_Position_Update(fc_position_config_t *config, const fc_estimator_state_t *state,
                         const fc_position_setpoint_t *setpoint, float dt, fc_position_out_t *out);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

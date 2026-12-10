@@ -1,0 +1,422 @@
+<?xml version="1.0"?>
+<sdf version="1.9">
+  <!--
+    Obstacle course for the avoidance tests (generated layout, sim x = North, y = West).
+    Same world name as test.world.sdf, so the controller and missions work unchanged.
+      north street   building across the 30 m N route + city blocks (9-16 m tall)
+      20 N leg       two 9 m poles on the 20 N, 0 -> 20 E leg
+      circle         18 m tower in the middle of the 8 m loiter circle around (0 N, 20 E)
+      south-east     forest of trees (trunk + crown, 6.4 m)
+      west           7 m wall with a 3 m door, and a parallel wall behind it
+      home           1.2 m crates, below the 5 m flight level
+  -->
+  <world name="quadcopter_world">
+    <gravity>0 0 -9.81</gravity>
+    <!-- Gazebo Harmonic uses the installed DART physics engine. -->
+    <physics name="1ms" type="dart">
+      <max_step_size>0.001</max_step_size>
+      <real_time_factor>1.0</real_time_factor>
+    </physics>
+
+    <plugin filename="gz-sim-physics-system" name="gz::sim::systems::Physics"/>
+    <plugin filename="gz-sim-user-commands-system" name="gz::sim::systems::UserCommands"/>
+    <plugin filename="gz-sim-scene-broadcaster-system" name="gz::sim::systems::SceneBroadcaster"/>
+    <!-- renders the drone's lidar and camera (x500_nav) -->
+    <plugin filename="gz-sim-sensors-system" name="gz::sim::systems::Sensors">
+      <render_engine>ogre2</render_engine>
+    </plugin>
+
+    <light name="sun" type="directional">
+      <cast_shadows>true</cast_shadows>
+      <pose>0 0 10 0 0 0</pose>
+      <diffuse>0.8 0.8 0.8 1</diffuse>
+      <specular>0.2 0.2 0.2 1</specular>
+      <direction>-0.5 0.1 -0.9</direction>
+    </light>
+
+    <model name="ground_plane">
+      <static>true</static>
+      <link name="link">
+        <collision name="collision">
+          <geometry><plane><normal>0 0 1</normal><size>200 200</size></plane></geometry>
+        </collision>
+        <visual name="visual">
+          <geometry><plane><normal>0 0 1</normal><size>200 200</size></plane></geometry>
+          <material><ambient>0.35 0.35 0.35 1</ambient><diffuse>0.35 0.35 0.35 1</diffuse></material>
+        </visual>
+      </link>
+    </model>
+
+    <model name="landing_pad">
+      <static>true</static>
+      <pose>0 0 0.025 0 0 0</pose>
+      <link name="link">
+        <visual name="visual">
+          <geometry><cylinder><radius>1.0</radius><length>0.05</length></cylinder></geometry>
+          <material><ambient>0.05 0.35 0.05 1</ambient><diffuse>0.05 0.5 0.05 1</diffuse></material>
+        </visual>
+      </link>
+    </model>
+
+    <model name="bldg_route_block">
+      <static>true</static>
+      <pose>15 0 5.000 0 0 0.0</pose>
+      <link name="link">
+        <collision name="collision"><geometry><box><size>4 8 10</size></box></geometry></collision>
+        <visual name="visual"><geometry><box><size>4 8 10</size></box></geometry><material><ambient>0.55 0.55 0.6 1</ambient><diffuse>0.55 0.55 0.6 1</diffuse></material></visual>
+      </link>
+    </model>
+
+    <model name="bldg_city_0">
+      <static>true</static>
+      <pose>26 9 7.000 0 0 0.0</pose>
+      <link name="link">
+        <collision name="collision"><geometry><box><size>8 6 14</size></box></geometry></collision>
+        <visual name="visual"><geometry><box><size>8 6 14</size></box></geometry><material><ambient>0.6 0.25 0.15 1</ambient><diffuse>0.6 0.25 0.15 1</diffuse></material></visual>
+      </link>
+    </model>
+
+    <model name="bldg_city_1">
+      <static>true</static>
+      <pose>36 9 4.500 0 0 0.0</pose>
+      <link name="link">
+        <collision name="collision"><geometry><box><size>6 6 9</size></box></geometry></collision>
+        <visual name="visual"><geometry><box><size>6 6 9</size></box></geometry><material><ambient>0.55 0.55 0.6 1</ambient><diffuse>0.55 0.55 0.6 1</diffuse></material></visual>
+      </link>
+    </model>
+
+    <model name="bldg_city_2">
+      <static>true</static>
+      <pose>26 -9 6.000 0 0 0.0</pose>
+      <link name="link">
+        <collision name="collision"><geometry><box><size>8 6 12</size></box></geometry></collision>
+        <visual name="visual"><geometry><box><size>8 6 12</size></box></geometry><material><ambient>0.6 0.25 0.15 1</ambient><diffuse>0.6 0.25 0.15 1</diffuse></material></visual>
+      </link>
+    </model>
+
+    <model name="bldg_city_3">
+      <static>true</static>
+      <pose>37 -9 8.000 0 0 0.0</pose>
+      <link name="link">
+        <collision name="collision"><geometry><box><size>6 8 16</size></box></geometry></collision>
+        <visual name="visual"><geometry><box><size>6 8 16</size></box></geometry><material><ambient>0.55 0.55 0.6 1</ambient><diffuse>0.55 0.55 0.6 1</diffuse></material></visual>
+      </link>
+    </model>
+
+    <model name="bldg_city_4">
+      <static>true</static>
+      <pose>45 0 5.500 0 0 0.0</pose>
+      <link name="link">
+        <collision name="collision"><geometry><box><size>6 14 11</size></box></geometry></collision>
+        <visual name="visual"><geometry><box><size>6 14 11</size></box></geometry><material><ambient>0.6 0.25 0.15 1</ambient><diffuse>0.6 0.25 0.15 1</diffuse></material></visual>
+      </link>
+    </model>
+
+    <model name="pole_leg_0">
+      <static>true</static>
+      <pose>20 -7.0 4.500 0 0 0</pose>
+      <link name="link">
+        <collision name="collision"><geometry><cylinder><radius>0.4</radius><length>9</length></cylinder></geometry></collision>
+        <visual name="visual"><geometry><cylinder><radius>0.4</radius><length>9</length></cylinder></geometry><material><ambient>0.8 0.8 0.1 1</ambient><diffuse>0.8 0.8 0.1 1</diffuse></material></visual>
+      </link>
+    </model>
+
+    <model name="pole_leg_1">
+      <static>true</static>
+      <pose>20 -11.0 4.500 0 0 0</pose>
+      <link name="link">
+        <collision name="collision"><geometry><cylinder><radius>0.4</radius><length>9</length></cylinder></geometry></collision>
+        <visual name="visual"><geometry><cylinder><radius>0.4</radius><length>9</length></cylinder></geometry><material><ambient>0.8 0.8 0.1 1</ambient><diffuse>0.8 0.8 0.1 1</diffuse></material></visual>
+      </link>
+    </model>
+
+    <model name="tower_center">
+      <static>true</static>
+      <pose>0 -20 9.000 0 0 0</pose>
+      <link name="link">
+        <collision name="collision"><geometry><cylinder><radius>1.2</radius><length>18</length></cylinder></geometry></collision>
+        <visual name="visual"><geometry><cylinder><radius>1.2</radius><length>18</length></cylinder></geometry><material><ambient>0.7 0.1 0.1 1</ambient><diffuse>0.7 0.1 0.1 1</diffuse></material></visual>
+      </link>
+    </model>
+
+    <model name="tree_0">
+      <static>true</static>
+      <pose>-12 -4 0 0 0 0</pose>
+      <link name="link">
+        <collision name="trunk"><pose>0 0 2.0 0 0 0</pose><geometry><cylinder><radius>0.25</radius><length>4.0</length></cylinder></geometry></collision>
+        <visual name="trunk"><pose>0 0 2.0 0 0 0</pose><geometry><cylinder><radius>0.25</radius><length>4.0</length></cylinder></geometry><material><ambient>0.35 0.22 0.1 1</ambient><diffuse>0.35 0.22 0.1 1</diffuse></material></visual>
+        <collision name="crown"><pose>0 0 5.0 0 0 0</pose><geometry><sphere><radius>1.4</radius></sphere></geometry></collision>
+        <visual name="crown"><pose>0 0 5.0 0 0 0</pose><geometry><sphere><radius>1.4</radius></sphere></geometry><material><ambient>0.15 0.45 0.12 1</ambient><diffuse>0.15 0.45 0.12 1</diffuse></material></visual>
+      </link>
+    </model>
+
+    <model name="tree_1">
+      <static>true</static>
+      <pose>-10 -10 0 0 0 0</pose>
+      <link name="link">
+        <collision name="trunk"><pose>0 0 2.0 0 0 0</pose><geometry><cylinder><radius>0.25</radius><length>4.0</length></cylinder></geometry></collision>
+        <visual name="trunk"><pose>0 0 2.0 0 0 0</pose><geometry><cylinder><radius>0.25</radius><length>4.0</length></cylinder></geometry><material><ambient>0.35 0.22 0.1 1</ambient><diffuse>0.35 0.22 0.1 1</diffuse></material></visual>
+        <collision name="crown"><pose>0 0 5.0 0 0 0</pose><geometry><sphere><radius>1.4</radius></sphere></geometry></collision>
+        <visual name="crown"><pose>0 0 5.0 0 0 0</pose><geometry><sphere><radius>1.4</radius></sphere></geometry><material><ambient>0.15 0.45 0.12 1</ambient><diffuse>0.15 0.45 0.12 1</diffuse></material></visual>
+      </link>
+    </model>
+
+    <model name="tree_2">
+      <static>true</static>
+      <pose>-12 -16 0 0 0 0</pose>
+      <link name="link">
+        <collision name="trunk"><pose>0 0 2.0 0 0 0</pose><geometry><cylinder><radius>0.25</radius><length>4.0</length></cylinder></geometry></collision>
+        <visual name="trunk"><pose>0 0 2.0 0 0 0</pose><geometry><cylinder><radius>0.25</radius><length>4.0</length></cylinder></geometry><material><ambient>0.35 0.22 0.1 1</ambient><diffuse>0.35 0.22 0.1 1</diffuse></material></visual>
+        <collision name="crown"><pose>0 0 5.0 0 0 0</pose><geometry><sphere><radius>1.4</radius></sphere></geometry></collision>
+        <visual name="crown"><pose>0 0 5.0 0 0 0</pose><geometry><sphere><radius>1.4</radius></sphere></geometry><material><ambient>0.15 0.45 0.12 1</ambient><diffuse>0.15 0.45 0.12 1</diffuse></material></visual>
+      </link>
+    </model>
+
+    <model name="tree_3">
+      <static>true</static>
+      <pose>-10 -22 0 0 0 0</pose>
+      <link name="link">
+        <collision name="trunk"><pose>0 0 2.0 0 0 0</pose><geometry><cylinder><radius>0.25</radius><length>4.0</length></cylinder></geometry></collision>
+        <visual name="trunk"><pose>0 0 2.0 0 0 0</pose><geometry><cylinder><radius>0.25</radius><length>4.0</length></cylinder></geometry><material><ambient>0.35 0.22 0.1 1</ambient><diffuse>0.35 0.22 0.1 1</diffuse></material></visual>
+        <collision name="crown"><pose>0 0 5.0 0 0 0</pose><geometry><sphere><radius>1.4</radius></sphere></geometry></collision>
+        <visual name="crown"><pose>0 0 5.0 0 0 0</pose><geometry><sphere><radius>1.4</radius></sphere></geometry><material><ambient>0.15 0.45 0.12 1</ambient><diffuse>0.15 0.45 0.12 1</diffuse></material></visual>
+      </link>
+    </model>
+
+    <model name="tree_4">
+      <static>true</static>
+      <pose>-12 -28 0 0 0 0</pose>
+      <link name="link">
+        <collision name="trunk"><pose>0 0 2.0 0 0 0</pose><geometry><cylinder><radius>0.25</radius><length>4.0</length></cylinder></geometry></collision>
+        <visual name="trunk"><pose>0 0 2.0 0 0 0</pose><geometry><cylinder><radius>0.25</radius><length>4.0</length></cylinder></geometry><material><ambient>0.35 0.22 0.1 1</ambient><diffuse>0.35 0.22 0.1 1</diffuse></material></visual>
+        <collision name="crown"><pose>0 0 5.0 0 0 0</pose><geometry><sphere><radius>1.4</radius></sphere></geometry></collision>
+        <visual name="crown"><pose>0 0 5.0 0 0 0</pose><geometry><sphere><radius>1.4</radius></sphere></geometry><material><ambient>0.15 0.45 0.12 1</ambient><diffuse>0.15 0.45 0.12 1</diffuse></material></visual>
+      </link>
+    </model>
+
+    <model name="tree_5">
+      <static>true</static>
+      <pose>-15 -4 0 0 0 0</pose>
+      <link name="link">
+        <collision name="trunk"><pose>0 0 2.0 0 0 0</pose><geometry><cylinder><radius>0.25</radius><length>4.0</length></cylinder></geometry></collision>
+        <visual name="trunk"><pose>0 0 2.0 0 0 0</pose><geometry><cylinder><radius>0.25</radius><length>4.0</length></cylinder></geometry><material><ambient>0.35 0.22 0.1 1</ambient><diffuse>0.35 0.22 0.1 1</diffuse></material></visual>
+        <collision name="crown"><pose>0 0 5.0 0 0 0</pose><geometry><sphere><radius>1.4</radius></sphere></geometry></collision>
+        <visual name="crown"><pose>0 0 5.0 0 0 0</pose><geometry><sphere><radius>1.4</radius></sphere></geometry><material><ambient>0.15 0.45 0.12 1</ambient><diffuse>0.15 0.45 0.12 1</diffuse></material></visual>
+      </link>
+    </model>
+
+    <model name="tree_6">
+      <static>true</static>
+      <pose>-17 -10 0 0 0 0</pose>
+      <link name="link">
+        <collision name="trunk"><pose>0 0 2.0 0 0 0</pose><geometry><cylinder><radius>0.25</radius><length>4.0</length></cylinder></geometry></collision>
+        <visual name="trunk"><pose>0 0 2.0 0 0 0</pose><geometry><cylinder><radius>0.25</radius><length>4.0</length></cylinder></geometry><material><ambient>0.35 0.22 0.1 1</ambient><diffuse>0.35 0.22 0.1 1</diffuse></material></visual>
+        <collision name="crown"><pose>0 0 5.0 0 0 0</pose><geometry><sphere><radius>1.4</radius></sphere></geometry></collision>
+        <visual name="crown"><pose>0 0 5.0 0 0 0</pose><geometry><sphere><radius>1.4</radius></sphere></geometry><material><ambient>0.15 0.45 0.12 1</ambient><diffuse>0.15 0.45 0.12 1</diffuse></material></visual>
+      </link>
+    </model>
+
+    <model name="tree_7">
+      <static>true</static>
+      <pose>-15 -16 0 0 0 0</pose>
+      <link name="link">
+        <collision name="trunk"><pose>0 0 2.0 0 0 0</pose><geometry><cylinder><radius>0.25</radius><length>4.0</length></cylinder></geometry></collision>
+        <visual name="trunk"><pose>0 0 2.0 0 0 0</pose><geometry><cylinder><radius>0.25</radius><length>4.0</length></cylinder></geometry><material><ambient>0.35 0.22 0.1 1</ambient><diffuse>0.35 0.22 0.1 1</diffuse></material></visual>
+        <collision name="crown"><pose>0 0 5.0 0 0 0</pose><geometry><sphere><radius>1.4</radius></sphere></geometry></collision>
+        <visual name="crown"><pose>0 0 5.0 0 0 0</pose><geometry><sphere><radius>1.4</radius></sphere></geometry><material><ambient>0.15 0.45 0.12 1</ambient><diffuse>0.15 0.45 0.12 1</diffuse></material></visual>
+      </link>
+    </model>
+
+    <model name="tree_8">
+      <static>true</static>
+      <pose>-17 -22 0 0 0 0</pose>
+      <link name="link">
+        <collision name="trunk"><pose>0 0 2.0 0 0 0</pose><geometry><cylinder><radius>0.25</radius><length>4.0</length></cylinder></geometry></collision>
+        <visual name="trunk"><pose>0 0 2.0 0 0 0</pose><geometry><cylinder><radius>0.25</radius><length>4.0</length></cylinder></geometry><material><ambient>0.35 0.22 0.1 1</ambient><diffuse>0.35 0.22 0.1 1</diffuse></material></visual>
+        <collision name="crown"><pose>0 0 5.0 0 0 0</pose><geometry><sphere><radius>1.4</radius></sphere></geometry></collision>
+        <visual name="crown"><pose>0 0 5.0 0 0 0</pose><geometry><sphere><radius>1.4</radius></sphere></geometry><material><ambient>0.15 0.45 0.12 1</ambient><diffuse>0.15 0.45 0.12 1</diffuse></material></visual>
+      </link>
+    </model>
+
+    <model name="tree_9">
+      <static>true</static>
+      <pose>-15 -28 0 0 0 0</pose>
+      <link name="link">
+        <collision name="trunk"><pose>0 0 2.0 0 0 0</pose><geometry><cylinder><radius>0.25</radius><length>4.0</length></cylinder></geometry></collision>
+        <visual name="trunk"><pose>0 0 2.0 0 0 0</pose><geometry><cylinder><radius>0.25</radius><length>4.0</length></cylinder></geometry><material><ambient>0.35 0.22 0.1 1</ambient><diffuse>0.35 0.22 0.1 1</diffuse></material></visual>
+        <collision name="crown"><pose>0 0 5.0 0 0 0</pose><geometry><sphere><radius>1.4</radius></sphere></geometry></collision>
+        <visual name="crown"><pose>0 0 5.0 0 0 0</pose><geometry><sphere><radius>1.4</radius></sphere></geometry><material><ambient>0.15 0.45 0.12 1</ambient><diffuse>0.15 0.45 0.12 1</diffuse></material></visual>
+      </link>
+    </model>
+
+    <model name="tree_10">
+      <static>true</static>
+      <pose>-22 -4 0 0 0 0</pose>
+      <link name="link">
+        <collision name="trunk"><pose>0 0 2.0 0 0 0</pose><geometry><cylinder><radius>0.25</radius><length>4.0</length></cylinder></geometry></collision>
+        <visual name="trunk"><pose>0 0 2.0 0 0 0</pose><geometry><cylinder><radius>0.25</radius><length>4.0</length></cylinder></geometry><material><ambient>0.35 0.22 0.1 1</ambient><diffuse>0.35 0.22 0.1 1</diffuse></material></visual>
+        <collision name="crown"><pose>0 0 5.0 0 0 0</pose><geometry><sphere><radius>1.4</radius></sphere></geometry></collision>
+        <visual name="crown"><pose>0 0 5.0 0 0 0</pose><geometry><sphere><radius>1.4</radius></sphere></geometry><material><ambient>0.15 0.45 0.12 1</ambient><diffuse>0.15 0.45 0.12 1</diffuse></material></visual>
+      </link>
+    </model>
+
+    <model name="tree_11">
+      <static>true</static>
+      <pose>-20 -10 0 0 0 0</pose>
+      <link name="link">
+        <collision name="trunk"><pose>0 0 2.0 0 0 0</pose><geometry><cylinder><radius>0.25</radius><length>4.0</length></cylinder></geometry></collision>
+        <visual name="trunk"><pose>0 0 2.0 0 0 0</pose><geometry><cylinder><radius>0.25</radius><length>4.0</length></cylinder></geometry><material><ambient>0.35 0.22 0.1 1</ambient><diffuse>0.35 0.22 0.1 1</diffuse></material></visual>
+        <collision name="crown"><pose>0 0 5.0 0 0 0</pose><geometry><sphere><radius>1.4</radius></sphere></geometry></collision>
+        <visual name="crown"><pose>0 0 5.0 0 0 0</pose><geometry><sphere><radius>1.4</radius></sphere></geometry><material><ambient>0.15 0.45 0.12 1</ambient><diffuse>0.15 0.45 0.12 1</diffuse></material></visual>
+      </link>
+    </model>
+
+    <model name="tree_12">
+      <static>true</static>
+      <pose>-22 -16 0 0 0 0</pose>
+      <link name="link">
+        <collision name="trunk"><pose>0 0 2.0 0 0 0</pose><geometry><cylinder><radius>0.25</radius><length>4.0</length></cylinder></geometry></collision>
+        <visual name="trunk"><pose>0 0 2.0 0 0 0</pose><geometry><cylinder><radius>0.25</radius><length>4.0</length></cylinder></geometry><material><ambient>0.35 0.22 0.1 1</ambient><diffuse>0.35 0.22 0.1 1</diffuse></material></visual>
+        <collision name="crown"><pose>0 0 5.0 0 0 0</pose><geometry><sphere><radius>1.4</radius></sphere></geometry></collision>
+        <visual name="crown"><pose>0 0 5.0 0 0 0</pose><geometry><sphere><radius>1.4</radius></sphere></geometry><material><ambient>0.15 0.45 0.12 1</ambient><diffuse>0.15 0.45 0.12 1</diffuse></material></visual>
+      </link>
+    </model>
+
+    <model name="tree_13">
+      <static>true</static>
+      <pose>-20 -22 0 0 0 0</pose>
+      <link name="link">
+        <collision name="trunk"><pose>0 0 2.0 0 0 0</pose><geometry><cylinder><radius>0.25</radius><length>4.0</length></cylinder></geometry></collision>
+        <visual name="trunk"><pose>0 0 2.0 0 0 0</pose><geometry><cylinder><radius>0.25</radius><length>4.0</length></cylinder></geometry><material><ambient>0.35 0.22 0.1 1</ambient><diffuse>0.35 0.22 0.1 1</diffuse></material></visual>
+        <collision name="crown"><pose>0 0 5.0 0 0 0</pose><geometry><sphere><radius>1.4</radius></sphere></geometry></collision>
+        <visual name="crown"><pose>0 0 5.0 0 0 0</pose><geometry><sphere><radius>1.4</radius></sphere></geometry><material><ambient>0.15 0.45 0.12 1</ambient><diffuse>0.15 0.45 0.12 1</diffuse></material></visual>
+      </link>
+    </model>
+
+    <model name="tree_14">
+      <static>true</static>
+      <pose>-22 -28 0 0 0 0</pose>
+      <link name="link">
+        <collision name="trunk"><pose>0 0 2.0 0 0 0</pose><geometry><cylinder><radius>0.25</radius><length>4.0</length></cylinder></geometry></collision>
+        <visual name="trunk"><pose>0 0 2.0 0 0 0</pose><geometry><cylinder><radius>0.25</radius><length>4.0</length></cylinder></geometry><material><ambient>0.35 0.22 0.1 1</ambient><diffuse>0.35 0.22 0.1 1</diffuse></material></visual>
+        <collision name="crown"><pose>0 0 5.0 0 0 0</pose><geometry><sphere><radius>1.4</radius></sphere></geometry></collision>
+        <visual name="crown"><pose>0 0 5.0 0 0 0</pose><geometry><sphere><radius>1.4</radius></sphere></geometry><material><ambient>0.15 0.45 0.12 1</ambient><diffuse>0.15 0.45 0.12 1</diffuse></material></visual>
+      </link>
+    </model>
+
+    <model name="tree_15">
+      <static>true</static>
+      <pose>-25 -4 0 0 0 0</pose>
+      <link name="link">
+        <collision name="trunk"><pose>0 0 2.0 0 0 0</pose><geometry><cylinder><radius>0.25</radius><length>4.0</length></cylinder></geometry></collision>
+        <visual name="trunk"><pose>0 0 2.0 0 0 0</pose><geometry><cylinder><radius>0.25</radius><length>4.0</length></cylinder></geometry><material><ambient>0.35 0.22 0.1 1</ambient><diffuse>0.35 0.22 0.1 1</diffuse></material></visual>
+        <collision name="crown"><pose>0 0 5.0 0 0 0</pose><geometry><sphere><radius>1.4</radius></sphere></geometry></collision>
+        <visual name="crown"><pose>0 0 5.0 0 0 0</pose><geometry><sphere><radius>1.4</radius></sphere></geometry><material><ambient>0.15 0.45 0.12 1</ambient><diffuse>0.15 0.45 0.12 1</diffuse></material></visual>
+      </link>
+    </model>
+
+    <model name="tree_16">
+      <static>true</static>
+      <pose>-27 -10 0 0 0 0</pose>
+      <link name="link">
+        <collision name="trunk"><pose>0 0 2.0 0 0 0</pose><geometry><cylinder><radius>0.25</radius><length>4.0</length></cylinder></geometry></collision>
+        <visual name="trunk"><pose>0 0 2.0 0 0 0</pose><geometry><cylinder><radius>0.25</radius><length>4.0</length></cylinder></geometry><material><ambient>0.35 0.22 0.1 1</ambient><diffuse>0.35 0.22 0.1 1</diffuse></material></visual>
+        <collision name="crown"><pose>0 0 5.0 0 0 0</pose><geometry><sphere><radius>1.4</radius></sphere></geometry></collision>
+        <visual name="crown"><pose>0 0 5.0 0 0 0</pose><geometry><sphere><radius>1.4</radius></sphere></geometry><material><ambient>0.15 0.45 0.12 1</ambient><diffuse>0.15 0.45 0.12 1</diffuse></material></visual>
+      </link>
+    </model>
+
+    <model name="tree_17">
+      <static>true</static>
+      <pose>-25 -16 0 0 0 0</pose>
+      <link name="link">
+        <collision name="trunk"><pose>0 0 2.0 0 0 0</pose><geometry><cylinder><radius>0.25</radius><length>4.0</length></cylinder></geometry></collision>
+        <visual name="trunk"><pose>0 0 2.0 0 0 0</pose><geometry><cylinder><radius>0.25</radius><length>4.0</length></cylinder></geometry><material><ambient>0.35 0.22 0.1 1</ambient><diffuse>0.35 0.22 0.1 1</diffuse></material></visual>
+        <collision name="crown"><pose>0 0 5.0 0 0 0</pose><geometry><sphere><radius>1.4</radius></sphere></geometry></collision>
+        <visual name="crown"><pose>0 0 5.0 0 0 0</pose><geometry><sphere><radius>1.4</radius></sphere></geometry><material><ambient>0.15 0.45 0.12 1</ambient><diffuse>0.15 0.45 0.12 1</diffuse></material></visual>
+      </link>
+    </model>
+
+    <model name="tree_18">
+      <static>true</static>
+      <pose>-27 -22 0 0 0 0</pose>
+      <link name="link">
+        <collision name="trunk"><pose>0 0 2.0 0 0 0</pose><geometry><cylinder><radius>0.25</radius><length>4.0</length></cylinder></geometry></collision>
+        <visual name="trunk"><pose>0 0 2.0 0 0 0</pose><geometry><cylinder><radius>0.25</radius><length>4.0</length></cylinder></geometry><material><ambient>0.35 0.22 0.1 1</ambient><diffuse>0.35 0.22 0.1 1</diffuse></material></visual>
+        <collision name="crown"><pose>0 0 5.0 0 0 0</pose><geometry><sphere><radius>1.4</radius></sphere></geometry></collision>
+        <visual name="crown"><pose>0 0 5.0 0 0 0</pose><geometry><sphere><radius>1.4</radius></sphere></geometry><material><ambient>0.15 0.45 0.12 1</ambient><diffuse>0.15 0.45 0.12 1</diffuse></material></visual>
+      </link>
+    </model>
+
+    <model name="tree_19">
+      <static>true</static>
+      <pose>-25 -28 0 0 0 0</pose>
+      <link name="link">
+        <collision name="trunk"><pose>0 0 2.0 0 0 0</pose><geometry><cylinder><radius>0.25</radius><length>4.0</length></cylinder></geometry></collision>
+        <visual name="trunk"><pose>0 0 2.0 0 0 0</pose><geometry><cylinder><radius>0.25</radius><length>4.0</length></cylinder></geometry><material><ambient>0.35 0.22 0.1 1</ambient><diffuse>0.35 0.22 0.1 1</diffuse></material></visual>
+        <collision name="crown"><pose>0 0 5.0 0 0 0</pose><geometry><sphere><radius>1.4</radius></sphere></geometry></collision>
+        <visual name="crown"><pose>0 0 5.0 0 0 0</pose><geometry><sphere><radius>1.4</radius></sphere></geometry><material><ambient>0.15 0.45 0.12 1</ambient><diffuse>0.15 0.45 0.12 1</diffuse></material></visual>
+      </link>
+    </model>
+
+    <model name="wall_west_a">
+      <static>true</static>
+      <pose>6.5 14 3.500 0 0 0.0</pose>
+      <link name="link">
+        <collision name="collision"><geometry><box><size>13 0.4 7</size></box></geometry></collision>
+        <visual name="visual"><geometry><box><size>13 0.4 7</size></box></geometry><material><ambient>0.75 0.7 0.55 1</ambient><diffuse>0.75 0.7 0.55 1</diffuse></material></visual>
+      </link>
+    </model>
+
+    <model name="wall_west_b">
+      <static>true</static>
+      <pose>23.5 14 3.500 0 0 0.0</pose>
+      <link name="link">
+        <collision name="collision"><geometry><box><size>15 0.4 7</size></box></geometry></collision>
+        <visual name="visual"><geometry><box><size>15 0.4 7</size></box></geometry><material><ambient>0.75 0.7 0.55 1</ambient><diffuse>0.75 0.7 0.55 1</diffuse></material></visual>
+      </link>
+    </model>
+
+    <model name="wall_west_c">
+      <static>true</static>
+      <pose>15 26 3.500 0 0 0.0</pose>
+      <link name="link">
+        <collision name="collision"><geometry><box><size>30 0.4 7</size></box></geometry></collision>
+        <visual name="visual"><geometry><box><size>30 0.4 7</size></box></geometry><material><ambient>0.75 0.7 0.55 1</ambient><diffuse>0.75 0.7 0.55 1</diffuse></material></visual>
+      </link>
+    </model>
+
+    <model name="crate_0">
+      <static>true</static>
+      <pose>-4 4 0.600 0 0 0.0</pose>
+      <link name="link">
+        <collision name="collision"><geometry><box><size>1.2 1.2 1.2</size></box></geometry></collision>
+        <visual name="visual"><geometry><box><size>1.2 1.2 1.2</size></box></geometry><material><ambient>0.5 0.35 0.15 1</ambient><diffuse>0.5 0.35 0.15 1</diffuse></material></visual>
+      </link>
+    </model>
+
+    <model name="crate_1">
+      <static>true</static>
+      <pose>-5 6 0.600 0 0 0.0</pose>
+      <link name="link">
+        <collision name="collision"><geometry><box><size>1.2 1.2 1.2</size></box></geometry></collision>
+        <visual name="visual"><geometry><box><size>1.2 1.2 1.2</size></box></geometry><material><ambient>0.5 0.35 0.15 1</ambient><diffuse>0.5 0.35 0.15 1</diffuse></material></visual>
+      </link>
+    </model>
+
+    <model name="crate_2">
+      <static>true</static>
+      <pose>5 5 0.600 0 0 0.0</pose>
+      <link name="link">
+        <collision name="collision"><geometry><box><size>1.2 1.2 1.2</size></box></geometry></collision>
+        <visual name="visual"><geometry><box><size>1.2 1.2 1.2</size></box></geometry><material><ambient>0.5 0.35 0.15 1</ambient><diffuse>0.5 0.35 0.15 1</diffuse></material></visual>
+      </link>
+    </model>
+
+    <include>
+      <uri>model://x500_nav</uri>
+      <name>x500</name>
+      <pose>0 0 1 0 0 0</pose>
+    </include>
+  </world>
+</sdf>

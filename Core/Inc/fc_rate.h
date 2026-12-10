@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+
 typedef struct {
     float gain_rate_k[3];
     float gain_rate_p[3];
@@ -20,10 +21,18 @@ typedef struct {
     uint32_t initialized;
 } fc_rate_config_t;
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 void FC_RateControl_ConfigDefault(fc_rate_config_t *config);
 void FC_RateControl_Reset(fc_rate_config_t *config);
 bool FC_RateControl_Update(fc_rate_config_t *config, const float rate_sp[3],
                            const float rate[3], float dt, bool landed,
                            float torque[3]);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

@@ -153,6 +153,13 @@ void FC_Estimator_Init(fc_estimator_config_t *config, fc_estimator_state_t *stat
     memset(config->gyro_sum_rad_s, 0, sizeof(config->gyro_sum_rad_s));
 }
 
+void FC_Estimator_SetInAir(fc_estimator_config_t *config, bool in_air)
+{
+    if (config != NULL) {
+        config->in_air = in_air ? 1U : 0U;
+    }
+}
+
 void FC_Estimator_FeedPosition(fc_estimator_state_t *state, const float pos_ned[3], const float vel_ned[3])
 {
     if ((state == NULL) || (pos_ned == NULL) || (vel_ned == NULL)) {
@@ -297,8 +304,11 @@ bool FC_Estimator_Update(fc_estimator_config_t *config, fc_estimator_state_t *st
             sqrtf(sample->accel_mps2[1] * sample->accel_mps2[1] +
                   sample->accel_mps2[2] * sample->accel_mps2[2]));
 
-        /* The gyro is a bias reading here, and that needs no position aid. */
-        update_gyro_bias(config, sample, dt);
+        /* On the ground the gyro is a bias reading, and that needs no position
+         * aid. In the air "quiet" only means "turning slowly": never learn. */
+        if (config->in_air == 0U) {
+            update_gyro_bias(config, sample, dt);
+        }
 
         /* Re-reading the tilt is a different matter. A vehicle parked at 20 deg
          * and a vehicle cornering at the same bank produce nearly the same

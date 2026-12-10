@@ -55,6 +55,8 @@ Core/Src/fc_sched.c \
 Core/Src/fc_orb.c \
 Core/Src/fc_param.c \
 Core/Src/fc_mission.c \
+Core/Src/fc_planner.c \
+Core/Src/fc_avoid.c \
 Core/Src/fc_gps.c \
 Core/Src/fc_compass.c \
 Core/Src/gps_parser.c \
@@ -119,6 +121,16 @@ Middlewares/Third_Party/FreeRTOS/Source/CMSIS_RTOS_V2/cmsis_os2.c \
 Middlewares/Third_Party/FreeRTOS/Source/portable/MemMang/heap_4.c \
 Middlewares/Third_Party/FreeRTOS/Source/portable/GCC/ARM_CM4F/port.c
 
+# Separate Renode image for TIM2 motor-PWM output testing.
+ifeq ($(RENODE_GPIO_PWM_TEST),1)
+TARGET = STM32H750_GPIO_PWM_TEST
+BUILD_DIR = build-renode-gpio
+C_SOURCES := $(filter-out Core/Src/main.c,$(C_SOURCES)) renode/gpio_pwm_test.c
+endif
+
+# C++ application sources
+CXX_SOURCES = $(wildcard Core/Src/*.cpp Core/Src/*.cc Core/Src/*.cxx)
+
 # ASM sources
 ASM_SOURCES =  \
 startup_stm32h750xx.s
@@ -136,11 +148,13 @@ PREFIX = arm-none-eabi-
 # either it can be added to the PATH environment variable.
 ifdef GCC_PATH
 CC = $(GCC_PATH)/$(PREFIX)gcc
+CXX = $(GCC_PATH)/$(PREFIX)g++
 AS = $(GCC_PATH)/$(PREFIX)gcc -x assembler-with-cpp
 CP = $(GCC_PATH)/$(PREFIX)objcopy
 SZ = $(GCC_PATH)/$(PREFIX)size
 else
 CC = $(PREFIX)gcc
+CXX = $(PREFIX)g++
 AS = $(PREFIX)gcc -x assembler-with-cpp
 CP = $(PREFIX)objcopy
 SZ = $(PREFIX)size
@@ -203,6 +217,16 @@ endif
 # Generate dependency information
 CFLAGS += -MMD -MP -MF"$(@:%.o=%.d)"
 
+CXX_STANDARD ?= gnu++17
+CXXFLAGS += $(MCU) $(C_DEFS) $(C_INCLUDES) $(OPT) -Wall -fdata-sections -ffunction-sections -std=$(CXX_STANDARD)
+
+ifeq ($(DEBUG), 1)
+CXXFLAGS += -g -gdwarf-2
+endif
+
+# Generate dependency information
+CXXFLAGS += -MMD -MP -MF"$(@:%.o=%.d)"
+
 
 #######################################
 # LDFLAGS
@@ -214,6 +238,8 @@ LDSCRIPT = STM32H750XX_FLASH.ld
 LIBS = -lc -lm -lnosys 
 LIBDIR = 
 LDFLAGS = $(MCU) -specs=nano.specs -T$(LDSCRIPT) $(LIBDIR) $(LIBS) -Wl,-Map=$(BUILD_DIR)/$(TARGET).map,--cref -Wl,--gc-sections
+# Always link through C++ so the C++ runtime is available to firmware modules.
+LINK = $(CXX)
 
 # default action: build all
 all: $(BUILD_DIR)/$(TARGET).elf $(BUILD_DIR)/$(TARGET).hex $(BUILD_DIR)/$(TARGET).bin
@@ -225,6 +251,12 @@ all: $(BUILD_DIR)/$(TARGET).elf $(BUILD_DIR)/$(TARGET).hex $(BUILD_DIR)/$(TARGET
 # list of objects
 OBJECTS = $(addprefix $(BUILD_DIR)/,$(notdir $(C_SOURCES:.c=.o)))
 vpath %.c $(sort $(dir $(C_SOURCES)))
+OBJECTS += $(addprefix $(BUILD_DIR)/,$(notdir $(CXX_SOURCES:.cpp=.o)))
+OBJECTS := $(OBJECTS:.cc=.o)
+OBJECTS := $(OBJECTS:.cxx=.o)
+vpath %.cpp $(sort $(dir $(CXX_SOURCES)))
+vpath %.cc $(sort $(dir $(CXX_SOURCES)))
+vpath %.cxx $(sort $(dir $(CXX_SOURCES)))
 # list of ASM program objects
 OBJECTS += $(addprefix $(BUILD_DIR)/,$(notdir $(ASM_SOURCES:.s=.o)))
 vpath %.s $(sort $(dir $(ASM_SOURCES)))
@@ -234,13 +266,22 @@ vpath %.S $(sort $(dir $(ASMM_SOURCES)))
 $(BUILD_DIR)/%.o: %.c Makefile | $(BUILD_DIR) 
 	$(CC) -c $(CFLAGS) -Wa,-a,-ad,-alms=$(BUILD_DIR)/$(notdir $(<:.c=.lst)) $< -o $@
 
+$(BUILD_DIR)/%.o: %.cpp Makefile | $(BUILD_DIR)
+	$(CXX) -c $(CXXFLAGS) -Wa,-a,-ad,-alms=$(BUILD_DIR)/$(notdir $(<:.cpp=.lst)) $< -o $@
+
+$(BUILD_DIR)/%.o: %.cc Makefile | $(BUILD_DIR)
+	$(CXX) -c $(CXXFLAGS) -Wa,-a,-ad,-alms=$(BUILD_DIR)/$(notdir $(<:.cc=.lst)) $< -o $@
+
+$(BUILD_DIR)/%.o: %.cxx Makefile | $(BUILD_DIR)
+	$(CXX) -c $(CXXFLAGS) -Wa,-a,-ad,-alms=$(BUILD_DIR)/$(notdir $(<:.cxx=.lst)) $< -o $@
+
 $(BUILD_DIR)/%.o: %.s Makefile | $(BUILD_DIR)
 	$(AS) -c $(CFLAGS) $< -o $@
 $(BUILD_DIR)/%.o: %.S Makefile | $(BUILD_DIR)
 	$(AS) -c $(CFLAGS) $< -o $@
 
 $(BUILD_DIR)/$(TARGET).elf: $(OBJECTS) Makefile
-	$(CC) $(OBJECTS) $(LDFLAGS) -o $@
+	$(LINK) $(OBJECTS) $(LDFLAGS) -o $@
 	$(SZ) $@
 
 $(BUILD_DIR)/%.hex: $(BUILD_DIR)/%.elf | $(BUILD_DIR)
@@ -263,6 +304,10 @@ clean:
 #######################################
 bootloader:
 	$(MAKE) -f Bootloader/Makefile clean
+	$(MAKE) -f Bootloader/Makefile
+
+.PHONY: boot
+boot:
 	$(MAKE) -f Bootloader/Makefile
 
 clean-bootloader:

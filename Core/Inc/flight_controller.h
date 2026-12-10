@@ -10,6 +10,8 @@
 #include "fc_position.h"
 #include "fc_land.h"
 #include "fc_guard.h"
+#include "fc_mission.h"
+
 
 typedef struct {
     bool imu_ready;
@@ -29,11 +31,24 @@ typedef struct {
 #define FC_FAULT_CONTROLLER         (1UL << 3)
 #define FC_FAULT_OUTPUT             (1UL << 4)
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 bool FC_Init(const imu_port_t *primary, const imu_port_t *secondary);
 void FC_Setpoint_Update(const fc_setpoint_t *setpoint);
 void FC_PositionSetpoint_Update(const fc_position_setpoint_t *setpoint);
+bool FC_Mission_Begin(uint32_t count);
+bool FC_Mission_Add(uint32_t seq, const fc_mission_item_t *item);
+bool FC_Mission_Commit(void);
+bool FC_Mission_StartCommand(void);
+void FC_Mission_Abort(void);
 void FC_Request_Disarm(void);
 void FC_Task(void *argument);
 const fc_health_t *FC_GetHealth(void);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

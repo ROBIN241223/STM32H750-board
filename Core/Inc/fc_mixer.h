@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include "fc_types.h"
 
+
 #define FC_MIXER_MAX_ROTORS 4U
 
 /* Phase F: control_allocator port from PX4 (ActuatorEffectivenessRotors +
@@ -49,8 +50,16 @@ typedef struct {
     uint32_t initialized;
 } fc_mixer_config_t;
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 void FC_Mixer_ConfigDefault(fc_mixer_config_t *config);
 bool FC_Mixer_Compute(fc_mixer_config_t *config, const fc_torque_cmd_t *torque,
                       float thrust_norm, bool armed, fc_motor_output_t *output);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

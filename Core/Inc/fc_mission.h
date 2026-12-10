@@ -21,6 +21,7 @@
 #include "fc_estimator.h"
 #include "fc_position.h"
 
+
 #define FC_MISSION_MAX_ITEMS 32U
 #define FC_MISSION_NAV_WAYPOINT      16
 #define FC_MISSION_NAV_LOITER_TURNS  18
@@ -28,6 +29,10 @@
 #define FC_MISSION_NAV_RETURN_TO_LAUNCH 20
 #define FC_MISSION_NAV_LAND          21
 #define FC_MISSION_NAV_TAKEOFF       22
+
+/* fc_mission_item_t.flags */
+#define FC_MISSION_ITEM_DETOUR       1U  /* inserted onboard by the avoidance planner */
+#define FC_MISSION_ITEM_PAUSE_AFTER  2U  /* hold and wait for a GCS decision when reached */
 
 typedef struct {
     /* NAV_WAYPOINT: p1=hold(s) p2=accept(m) p4=yaw(deg)
@@ -40,9 +45,10 @@ typedef struct {
     float p2;
     float p3;
     float p4;
-    float x;   /* NED east offset (m) */
-    float y;   /* NED north offset (m) */
+    float x;   /* NED north offset from home (m) == pos_ned[0] */
+    float y;   /* NED east offset from home (m)  == pos_ned[1] */
     float z;   /* altitude, positive UP (m) */
+    uint32_t flags; /* FC_MISSION_ITEM_* */
 } fc_mission_item_t;
 
 typedef struct {
@@ -53,6 +59,8 @@ typedef struct {
     float climb_rate;      /* max altitude climb (m/s, up) */
     float descend_rate;    /* max altitude descend (m/s, down) */
     float land_alt;        /* altitude where LAND phase finishes (m, up) */
+    float cruise_speed;    /* MPC_XY_CRUISE: horizontal mission speed (m/s) */
+    float acc_xy;          /* horizontal accel of the reference point (m/s^2) */
 } fc_mission_config_t;
 
 typedef struct {
@@ -69,7 +77,22 @@ typedef struct {
     float phi0;            /* loiter entry phase angle (rad) */
     float laps_full;       /* completed full laps on the circle */
     float ref_alt_prev;
+    float ref_x;           /* moving horizontal reference (carrot), NED north */
+    float ref_y;           /* moving horizontal reference (carrot), NED east */
+    float ref_v;           /* current speed of the reference along the leg (m/s) */
+    uint32_t loiter_stage; /* 0 init, 1 fly onto circle, 2 on circle, 3 spiral from centre */
+    float loiter_dir;      /* +1 clockwise (radius > 0), -1 counter-clockwise */
+    float loiter_phase;    /* phase angle travelled on the circle (rad, signed) */
+    float loiter_t;        /* seconds on the circle */
+    uint32_t paused;       /* 1: hold at the reference, do not advance */
+    uint32_t revision;     /* incremented on every onboard change of items[] */
+    float leg_start_x;     /* where the current (non-detour) leg began, NED north */
+    float leg_start_y;     /* NED east */
 } fc_mission_t;
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 void FC_Mission_ConfigDefault(fc_mission_config_t *config);
 void FC_Mission_Init(fc_mission_t *mission);
@@ -80,7 +103,18 @@ bool FC_Mission_Start(fc_mission_t *mission, const fc_estimator_state_t *state);
 bool FC_Mission_Active(const fc_mission_t *mission);
 uint32_t FC_Mission_Index(const fc_mission_t *mission);
 uint32_t FC_Mission_Count(const fc_mission_t *mission);
+/* Onboard edits (avoidance re-planning). Each bumps mission->revision. */
+bool FC_Mission_Insert(fc_mission_t *mission, uint32_t index, const fc_mission_item_t *item);
+void FC_Mission_Remove(fc_mission_t *mission, uint32_t index);
+void FC_Mission_Truncate(fc_mission_t *mission, uint32_t count);
+void FC_Mission_Pause(fc_mission_t *mission, bool paused);
+/* restart the current leg (after its item was replaced) */
+void FC_Mission_RestartLeg(fc_mission_t *mission);
 bool FC_Mission_Update(const fc_mission_config_t *config, fc_mission_t *mission,
                        const fc_estimator_state_t *state, float dt, fc_position_setpoint_t *sp);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

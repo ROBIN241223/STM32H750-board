@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+
 /* ===========================================================================
  * CONFIGURATION
  * =========================================================================== */
@@ -43,6 +44,10 @@ typedef struct {
 /* ===========================================================================
  * FUNCTIONS
  * =========================================================================== */
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 /**
  * @brief Initialize SD card logger
@@ -85,5 +90,9 @@ void SD_Logger_Stats(uint32_t *bytes_written, uint32_t *records_written, uint32_
  * @brief FreeRTOS task: periodic log flush, manage logging state
  */
 void SD_Logger_Task(void *argument);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* SD_LOGGER_H */

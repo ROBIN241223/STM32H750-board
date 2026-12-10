@@ -1,4 +1,5 @@
 build/
+build-renode/
 build_boot/
 *.so
 *.o
