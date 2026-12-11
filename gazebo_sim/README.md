@@ -111,7 +111,18 @@ Enabled by default (`GZ_AVOID=0` turns it off). The pipeline runs in the C firmw
    detour zig-zags. A route that starts inside the margin may only move away from obstacles.
 4. **Repulsion field**: setpoints closer than 2.5 m to an obstacle get a push
    `K (1/d - 1/R) / d^2` (at most 1.2 m, filtered with tau 0.4 s), like two like poles of a magnet repelling.
-5. **Smooth motion**: detour corners are rounded with a Bezier curve and taken at speed,
+5. **MPC fallback** (`fc_mpc.c`): when Hybrid A* has no route at either margin, a sampling
+   MPC (cross-entropy method, 96 samples x 5 iterations) optimises the horizontal
+   acceleration over a 6 s horizon on a double-integrator model (|a| <= 1.5 m/s^2,
+   |v| <= 1.0 m/s). It uses the continuous distance field instead of inflated cells, with a
+   hard clearance of 0.85 m to mapped cell centres (frame 0.35 + half cell 0.25 + 0.25 m),
+   and a grid cost-to-go to the goal. It is re-solved every second (receding horizon). The
+   grid search is tried again on every re-solve. Within 2 m of the goal the vehicle flies
+   straight in. If the MPC has no safe trajectory that gets closer, the drone holds and QGC
+   is asked as before. The console `avoid` command shows which planner is active.
+6. **Tight-passage speed limit**: below 1.5 m clearance, here or 1.5 s ahead along the
+   velocity, the route speed is capped at 1.0 m/s until clearance is back above 1.75 m.
+7. **Smooth motion**: detour corners are rounded with a Bezier curve and taken at speed,
    and a jerk-limited tracker (|a| <= acc + 1 m/s^2, jerk <= 8 m/s^3) follows the reference,
    so a re-plan no longer makes the velocity setpoint jump.
 
@@ -147,7 +158,9 @@ the cylinders placed in the world).
 | jerk peak, old vs smoothed | 69 to 104 m/s^3 down to 17 m/s^3 (p99 rose from about 7.5 to about 12.5) |
 | `cylinder2` | reached the target (0.01 m), 186 m path, 14 re-plans: the map starts empty, so the first route goes east until the lidar sees the buildings |
 | `straight` (GUI) | reached the goal and landed, 7 re-plans, closest building 1.51 m, jerk peak 16.3 m/s^3 |
-| `cylinder` (GUI) | blocked in the gap: the lidar sees the gap between the buildings as about 2 m of free space, less than twice the 1.0 m minimum margin, so the drone held and asked QGC; RTL landed it safely |
+| `cylinder` (GUI, MPC fallback) | 3 runs reached the target (0.01 m) through the 3 m gap and landed, 0 blocked; 9 to 12 MPC solves; closest wall 1.03 / 0.85 m (true geometry); peak speed in the gap 1.94 m/s, 1.52 m/s with look-ahead braking (setpoint stays at 1.0 m/s, the excess is controller overshoot at the entrance) |
+| `straight`, `square_circle` (GUI, with the speed limit) | both landed, MPC not used, closest building 1.41 / 1.67 m |
+| `cylinder` (GUI, before the MPC) | blocked in the gap: the lidar sees the gap between the buildings as about 2 m of free space, less than twice the 1.0 m minimum margin, so the drone held and asked QGC; RTL landed it safely |
 
 These are simulation results only. Nothing here has been flown on the real board.
 

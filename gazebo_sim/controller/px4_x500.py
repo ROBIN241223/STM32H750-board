@@ -466,6 +466,7 @@ class Mission(ctypes.Structure):
         ('blend_p0', ctypes.c_float * 2), ('blend_p2', ctypes.c_float * 2),
         ('sm_init', ctypes.c_uint32), ('sm_p', ctypes.c_float * 2),
         ('sm_v', ctypes.c_float * 2), ('sm_a', ctypes.c_float * 2),
+        ('speed_cap', ctypes.c_float),
     ]
 
 
@@ -507,6 +508,7 @@ class AvoidState(ctypes.Structure):
         ('replans', ctypes.c_uint32), ('waiting', ctypes.c_uint32),
         ('push_ned', ctypes.c_float * 2), ('clearance_m', ctypes.c_float),
         ('narrow', ctypes.c_uint32), ('nominal_inflate_m', ctypes.c_float),
+        ('mpc', ctypes.c_uint32), ('mpc_plans', ctypes.c_uint32), ('mpc_clear_m', ctypes.c_float),
     ]
 
 
@@ -1112,6 +1114,8 @@ def main():
                                          {AVOID_OK: 'ok', AVOID_REPLANNED: 're-planned', AVOID_BLOCKED: 'BLOCKED',
                                           AVOID_WAITING: 'waiting for GCS'}.get(int(avoid.status), '?')),
                         'replans': int(avoid.replans),
+                        'mpc': int(avoid.mpc) if AVOID else 0,
+                        'mpc_plans': int(avoid.mpc_plans) if AVOID else 0,
                         'clearance': float(avoid.clearance_m) if AVOID else -1.0,
                         'push': math.hypot(avoid.push_ned[0], avoid.push_ned[1]) if AVOID else 0.0,
                         'occupied': int(_lib.FC_Planner_OccupiedCount()) if AVOID else 0,
@@ -1287,8 +1291,9 @@ def main():
                     desc = ' | '.join('%d(%s%s) N=%.1f E=%.1f alt=%.1f r=%g' % (
                         it[0], _MAV_NAME.get(it[0], '?'), '*' if it[8] & 1 else '',
                         it[5], it[6], it[7], it[3]) for it in items_c)
-                    print(f'-> QUY DAO MOI (rev {last_revision}, lenh hien tai #{cur}): {desc}', flush=True)
-                    log_event(now, 'replan', 'cur=%d | %s' % (cur, desc))
+                    algo = ('MPC clear=%.2f' % avoid.mpc_clear_m) if avoid.mpc else 'HybridA*'
+                    print(f'-> QUY DAO MOI [{algo}] (rev {last_revision}, lenh hien tai #{cur}): {desc}', flush=True)
+                    log_event(now, 'replan', 'algo=%s cur=%d | %s' % (algo.replace(' ', '_'), cur, desc))
                     qgc_route = items_c
                     prev_idx = -1   # force the leg/progress report below
                 # the navigator follows every re-plan at once; QGC gets the

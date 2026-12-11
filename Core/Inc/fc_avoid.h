@@ -46,6 +46,9 @@ typedef struct {
     float clearance_m;      /* distance to the nearest mapped obstacle */
     uint32_t narrow;        /* 1 while flying a route planned with the reduced margin */
     float nominal_inflate_m;/* planner margin to restore after the narrow passage */
+    uint32_t mpc;           /* 1 while following the MPC fallback route */
+    uint32_t mpc_plans;     /* number of MPC solutions used */
+    float mpc_clear_m;      /* smallest clearance of the last MPC trajectory */
 } fc_avoid_t;
 
 /* Repulsion: obstacles closer than FC_AVOID_REPEL_R_M push the position
@@ -59,6 +62,11 @@ typedef struct {
 #define FC_AVOID_NARROW_INFLATE_M 1.0f   /* margin tried when the nominal one finds no route */
 #define FC_AVOID_NARROW_GAIN      1.4f   /* ...or when its route is this much longer (+3 m) */
 #define FC_AVOID_REPLAN_HOLDOFF_S 0.4f   /* minimum time between two re-plans */
+#define FC_AVOID_MPC_PERIOD_S     1.0f   /* the MPC route is re-solved this often */
+#define FC_AVOID_MPC_FINAL_M      2.0f   /* closer than this: straight in, no more re-solves */
+#define FC_AVOID_TIGHT_IN_M       1.5f   /* clearance (to cell centres) below this: speed capped ... */
+#define FC_AVOID_TIGHT_OUT_M      1.75f  /* ... until it is above this again */
+#define FC_AVOID_TIGHT_LOOK_S     1.5f   /* look-ahead along the velocity (s) */
 
 #ifdef __cplusplus
 extern "C" {

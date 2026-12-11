@@ -411,6 +411,102 @@ static void heuristic_from(int gi, int gj)
     }
 }
 
+/* ---- cost-to-go for the MPC fallback ---------------------------------------- */
+static float gf_n;
+static float gf_e;
+
+bool FC_Planner_GoalField(float goal_n, float goal_e, float min_clear_m)
+{
+    static const int di8[8] = { 1, -1, 0, 0, 1, 1, -1, -1 };
+    static const int dj8[8] = { 0, 0, 1, -1, 1, -1, 1, -1 };
+    int gi;
+    int gj;
+    if (!cell_of(goal_n, goal_e, &gi, &gj)) {
+        return false;
+    }
+    update_dist();
+    const uint32_t lim = (uint32_t)(min_clear_m * 10.0f + 0.5f);
+    gf_n = goal_n;
+    gf_e = goal_e;
+    memset(h2d, 0xFF, sizeof(h2d));
+    heap_n = 0U;
+    const uint32_t g = (uint32_t)(gi * N + gj);
+    h2d[g] = 0U;               /* the goal itself is always a valid end */
+    heap_push(0U, g);
+    while (heap_n > 0U) {
+        const uint32_t top = heap_pop();
+        const uint32_t idx = top & 0xFFFFU;
+        if ((top >> 16) > h2d[idx]) { continue; }
+        const int ci = (int)(idx / N);
+        const int cj = (int)(idx % N);
+        for (int k = 0; k < 8; k++) {
+            const int ni = ci + di8[k];
+            const int nj = cj + dj8[k];
+            if ((ni < 0) || (ni >= N) || (nj < 0) || (nj >= N)) { continue; }
+            const uint32_t nidx = (uint32_t)(ni * N + nj);
+            if (dist_dm[nidx] < lim) { continue; }
+            const uint32_t ng = (uint32_t)h2d[idx] + ((k < 4) ? 10U : 14U);
+            if (ng < h2d[nidx]) {
+                h2d[nidx] = (uint16_t)ng;
+                heap_push(ng, nidx);
+            }
+        }
+    }
+    return true;
+}
+
+float FC_Planner_GoalCost(float n, float e)
+{
+    int i;
+    int j;
+    if (!cell_of(n, e, &i, &j)) {
+        return INFINITY;
+    }
+    const uint16_t h = h2d[i * N + j];
+    if (h == 0xFFFFU) {
+        /* a blocked rim cell (too close to a wall): cost through the best
+         * reachable neighbour, so a vehicle that drifted in can still be led
+         * out; the MPC's own clearance check decides what is safe */
+        float best = INFINITY;
+        for (int di = -1; di <= 1; di++) {
+            for (int dj = -1; dj <= 1; dj++) {
+                const int ni = i + di;
+                const int nj = j + dj;
+                if ((ni < 0) || (ni >= N) || (nj < 0) || (nj >= N)) { continue; }
+                const uint16_t hn = h2d[ni * N + nj];
+                if (hn == 0xFFFFU) { continue; }
+                const float dn = origin_n + ((float)ni + 0.5f) * FC_PLANNER_RES_M;
+                const float de = origin_e + ((float)nj + 0.5f) * FC_PLANNER_RES_M;
+                best = fminf(best, 0.05f * (float)hn + hypotf(n - dn, e - de));
+            }
+        }
+        return best;
+    }
+    /* cell value (0.5 m per 10) plus the offset inside the cell, so the cost
+     * is not flat across a cell */
+    const float cn = origin_n + ((float)i + 0.5f) * FC_PLANNER_RES_M;
+    const float ce = origin_e + ((float)j + 0.5f) * FC_PLANNER_RES_M;
+    if (h == 0U) {
+        return hypotf(n - gf_n, e - gf_e);
+    }
+    float best = INFINITY;
+    for (int k = 0; k < 4; k++) {          /* the neighbour leading downhill */
+        const int ni = i + ((k == 0) ? 1 : (k == 1) ? -1 : 0);
+        const int nj = j + ((k == 2) ? 1 : (k == 3) ? -1 : 0);
+        if ((ni < 0) || (ni >= N) || (nj < 0) || (nj >= N)) { continue; }
+        const uint16_t hn = h2d[ni * N + nj];
+        if (hn < h) {
+            const float dn = origin_n + ((float)ni + 0.5f) * FC_PLANNER_RES_M;
+            const float de = origin_e + ((float)nj + 0.5f) * FC_PLANNER_RES_M;
+            best = fminf(best, 0.05f * (float)hn + hypotf(n - dn, e - de));
+        }
+    }
+    if (isfinite(best)) {
+        return best;
+    }
+    return 0.05f * (float)h + hypotf(n - cn, e - ce);
+}
+
 /* ---- Hybrid A* ------------------------------------------------------------
  * State (north, east, heading); heading is continuous inside a node and
  * binned (HA_BINS) only for the closed set. Expansions are arcs of HA_STEP_M

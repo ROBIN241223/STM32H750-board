@@ -2147,3 +2147,54 @@ bash gazebo_sim/run_qgc_sitl.sh
 **Chưa kiểm chứng / còn tồn tại**
 - Bay tới hình trụ thứ nhất cần lề nhỏ hơn 1,0 m; chưa đổi lề, chờ người dùng quyết định.
 - Bộ làm mượt chưa chạy trên board thật.
+
+### Bổ sung — MPC dự phòng khi Hybrid A* không tìm được đường (cùng ngày)
+
+**Đã triển khai**
+- `fc_mpc.c/.h` (mới), MPC lấy mẫu theo động lực học:
+  - Mô hình tích phân kép, |a| ≤ 1,5 m/s², |v| ≤ 1,0 m/s, chân trời 6 s (30 bước 0,2 s).
+    Gia tốc hằng từng đoạn 1 s.
+  - Tối ưu: cross-entropy, 96 mẫu × 5 vòng. Khởi động ấm từ nghiệm trước, kèm một quỹ đạo
+    dẫn hướng: đi xuống theo cost-to-go, bị đẩy về giữa khe.
+  - Chi phí: khoảng cách mềm (< 1,5 m), gia tốc, thay đổi gia tốc giữa các đoạn,
+    cost-to-go từng bước và cuối, tốc độ cuối.
+  - Ràng buộc cứng: cách tâm ô bị chiếm ≥ 0,85 m (thân 0,35 + nửa ô 0,25 + 0,25 dự phòng).
+    Nếu xuất phát đã gần hơn ngưỡng, chỉ cho phép không tiến lại gần thêm.
+  - Mỗi lần giải mất 1,8 ms trên PC; trên STM32 chưa đo.
+- `fc_planner.c`: `FC_Planner_GoalField` / `FC_Planner_GoalCost`. Dijkstra trên bản đồ thô,
+  chỉ chặn các ô gần tường hơn ngưỡng cứng, không dùng lề nới. Ô viền đi qua ô kề còn đi được.
+- `fc_avoid.c`: dùng MPC khi `plan_route` (lề 1,5 rồi 1,0 m) thất bại.
+  - Điểm MPC được chèn thành detour có cờ `FC_MISSION_ITEM_SLOW`.
+  - Giải lại mỗi 1 s; mỗi lần đều thử Hybrid A* trước.
+  - Thoát MPC khi đường tới đích thông lại.
+  - Cách đích dưới 2 m và đoạn thẳng đủ an toàn thì bay thẳng vào. Pha này sửa lỗi: drone
+    quanh quẩn ở đích vì chặng bị khởi động lại mỗi giây.
+  - Khi MPC cũng thất bại, drone giữ vị trí và hỏi QGC 1..4 như cũ.
+- Giới hạn tốc độ khe hẹp: `fc_mission_t.speed_cap` = 1,0 m/s khi khoảng cách tại chỗ hoặc
+  sau 1,5 s theo vận tốc < 1,5 m; nhả ra khi > 1,75 m. Bộ làm mượt cũng tôn trọng giới hạn này.
+- Python: ctypes thêm `speed_cap` và `mpc`/`mpc_plans`/`mpc_clear_m`. Log `replan` ghi
+  `algo=HybridA*|MPC`; lệnh console `avoid` cho biết planner đang dùng. Makefile thêm `fc_mpc.c`.
+- Test: `test_avoid_mpc_through_gap` (khe 2,5 m mà cả hai lề đều chặn; drone vào đích, giữ 2 s,
+  ra lại; khoảng cách 1,00 m, ≤ 1,00 m/s), `test_avoid_mpc_no_route_blocks` (đích trong hộp kín
+  → BLOCKED). Firmware build sạch.
+
+**Lỗi tìm ra khi bay thử trên GUI và đã sửa**
+1. Quỹ đạo vượt qua đích rồi quay lại; vị trí bị lố nằm ở ô viền nên MPC báo không có đường
+   → cắt route khi tới đích, cho phép thoát từ ô viền.
+2. Drone quanh quẩn ở đích → pha tiếp cận cuối.
+3. Cách tường thật chỉ 0,69 m, rồi 0,50 m. Nguyên nhân: khoảng cách đo tới tâm ô nên lệch
+   0,25 m; route bị gợn đổi hướng gấp, drone vọt qua setpoint khoảng 0,9 m
+   → ngưỡng cứng 0,85 m, phạt thay đổi gia tốc, v ≤ 1,0 m/s.
+4. Tốc độ thật 1,94 m/s ở miệng khe, dù setpoint chỉ 1,0 → phanh dựa trên điểm sẽ tới sau 1,5 s.
+
+**Đã kiểm chứng (Gazebo GUI; lidar, vật cản là mô phỏng)**
+- `cylinder` sau các bản sửa: 3 lần liên tiếp tới hình trụ (lệch 0,01 m) qua khe 3 m, về Home,
+  hạ cánh, 0 lần kẹt. MPC giải 9–12 lần mỗi chuyến.
+  - Khoảng cách tường thật: 1,03 m và 0,85 m ở hai lần cuối.
+  - Tốc độ đỉnh trong khe: 1,94 → 1,52 m/s với phanh sớm.
+- `straight` (1,41 m) và `square_circle` (1,67 m) với giới hạn tốc độ: hạ cánh, không dùng MPC.
+
+**Chưa kiểm chứng / còn tồn tại**
+- Tốc độ thật vẫn vượt 1,0 m/s ở miệng khe do bộ điều khiển vị trí vọt lố.
+- Khoảng cách 0,85 m tới tường đủ cho thân x500 (0,35 m) nhưng sát; mới bay 3 lần.
+- Thời gian giải MPC trên STM32H750 chưa đo.

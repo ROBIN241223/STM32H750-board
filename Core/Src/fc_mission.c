@@ -226,6 +226,21 @@ typedef struct {
     float v;
 } corner_t;
 
+/* speed limit of a leg: cruise, the slow speed on MPC passage legs, and the
+ * avoidance's cap near obstacles */
+static float item_speed(const fc_mission_config_t *config, const fc_mission_t *mission,
+                        const fc_mission_item_t *it)
+{
+    float v = (config->cruise_speed > 0.1f) ? config->cruise_speed : 0.1f;
+    if ((it->flags & FC_MISSION_ITEM_SLOW) != 0U) {
+        v = fminf(v, FC_MISSION_SLOW_SPEED);
+    }
+    if (mission->speed_cap > 0.1f) {
+        v = fminf(v, mission->speed_cap);
+    }
+    return v;
+}
+
 static bool corner_geom(const fc_mission_config_t *config, const fc_mission_t *mission, corner_t *cg)
 {
     const fc_mission_item_t *it = &mission->items[mission->index];
@@ -267,7 +282,7 @@ static bool corner_geom(const fc_mission_config_t *config, const fc_mission_t *m
     cg->p0[1] = it->y - ay / la * b;
     cg->p2[0] = it->x + bx / lb * b;
     cg->p2[1] = it->y + by / lb * b;
-    cg->v = config->cruise_speed;
+    cg->v = fminf(item_speed(config, mission, it), item_speed(config, mission, nx));
     if (turn > 1e-3f) {
         const float r = b / tanf(0.5f * turn);
         cg->v = fminf(cg->v, sqrtf(config->acc_xy * r));
@@ -335,7 +350,7 @@ static float move_ref(const fc_mission_config_t *config, fc_mission_t *mission,
         return 0.0f;
     }
 
-    float v_cap = (config->cruise_speed > 0.1f) ? config->cruise_speed : 0.1f;
+    float v_cap = item_speed(config, mission, &mission->items[mission->index]);
     const float v_brake = sqrtf(v_end * v_end + 2.0f * acc * d);
     if (v_brake < v_cap) { v_cap = v_brake; }
     const float lead = sqrtf((mission->ref_x - px) * (mission->ref_x - px) +
@@ -761,7 +776,8 @@ static void smooth_xy(const fc_mission_config_t *config, fc_mission_t *mission,
     }
     /* commanded velocity: reference + correction, never above the cruise speed */
     float vcmd[2] = { sp->velocity_ned[0] + vc[0], sp->velocity_ned[1] + vc[1] };
-    const float vmax = fmaxf(config->cruise_speed, hypotf(sp->velocity_ned[0], sp->velocity_ned[1]));
+    const float vmax = fmaxf(item_speed(config, mission, &mission->items[mission->index]),
+                             hypotf(sp->velocity_ned[0], sp->velocity_ned[1]));
     const float vcmdn = hypotf(vcmd[0], vcmd[1]);
     if (vcmdn > vmax) {
         vcmd[0] *= vmax / vcmdn;

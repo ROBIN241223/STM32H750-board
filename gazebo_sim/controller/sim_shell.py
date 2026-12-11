@@ -166,5 +166,7 @@ class SimShell:
     def _avoid(self):
         s = self._snap()
         return ('avoid: %s, re-plans %d, occupied cells %d (0.5 m grid, simulated lidar)\n'
-                '  nearest obstacle %.1f m, repulsion push %.2f m\n' % (
-                    s['avoid_status'], s['replans'], s['occupied'], s['clearance'], s['push']))
+                '  nearest obstacle %.1f m, repulsion push %.2f m\n'
+                '  route search: %s, MPC solutions used %d\n' % (
+                    s['avoid_status'], s['replans'], s['occupied'], s['clearance'], s['push'],
+                    'MPC (dynamics)' if s.get('mpc') else 'Hybrid A*', s.get('mpc_plans', 0)))

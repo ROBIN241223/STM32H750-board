@@ -33,6 +33,8 @@
 /* fc_mission_item_t.flags */
 #define FC_MISSION_ITEM_DETOUR       1U  /* inserted onboard by the avoidance planner */
 #define FC_MISSION_ITEM_PAUSE_AFTER  2U  /* hold and wait for a GCS decision when reached */
+#define FC_MISSION_ITEM_SLOW         4U  /* fly this leg at FC_MISSION_SLOW_SPEED at most */
+#define FC_MISSION_SLOW_SPEED        1.0f /* m/s, MPC routes through tight passages */
 
 typedef struct {
     /* NAV_WAYPOINT: p1=hold(s) p2=accept(m) p4=yaw(deg)
@@ -96,6 +98,7 @@ typedef struct {
     float sm_p[2];         /* smoothed horizontal setpoint: position (N, E) */
     float sm_v[2];         /* velocity */
     float sm_a[2];         /* acceleration */
+    float speed_cap;       /* horizontal speed limit set by the avoidance (m/s, 0 = none) */
 } fc_mission_t;
 
 #ifdef __cplusplus

@@ -141,6 +141,7 @@ the Gazebo SIL (`controller/px4_x500.py` loads them via ctypes):
 | `fc_mission` | Mission navigator (TAKEOFF/WAYPOINT/LOITER/RTL/LAND), Bezier corner rounding, jerk-limited setpoint smoother |
 | `fc_planner` | 2-D occupancy map from lidar, Hybrid A* route search, elastic-band route tightening |
 | `fc_avoid` | Obstacle avoidance: repulsion field, re-planning, narrow-gap fallback, "no path" decisions |
+| `fc_mpc` | Sampling MPC on the vehicle dynamics, used when Hybrid A* finds no route |
 
 `imu_icm42688` + `imu_port_spi` drive the two ICM-42688 over SPI with polling (the board
 exposes no DRDY/INT net); `flight_controller` owns the pipeline, health flags and the
@@ -214,7 +215,9 @@ mission load straight; arm; mode mission
 
 The lidar fills an occupancy map, Hybrid A* finds a route around what it sees, an elastic
 band pulls the route tight, and a repulsion field pushes the setpoint away from close
-obstacles. Each new route is sent back to QGC. When no route exists the drone holds and QGC
+obstacles. If Hybrid A* finds no route, a sampling MPC on the vehicle dynamics searches for
+one through passages the grid search closes. Each new route is sent back to QGC. When
+neither finds a route the drone holds and QGC
 picks one of four choices (1 retry, 2 land here, 3 back to the start of the leg, 4 return
 home and land). Details, console commands
 and measured results: [gazebo_sim/README.md](gazebo_sim/README.md#obstacle-avoidance).

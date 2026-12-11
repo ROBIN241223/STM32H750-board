@@ -76,6 +76,14 @@ void FC_Planner_SetInflation(float inflate_m);
 /* Centres (north, east) of up to max_cells occupied cells, for display. */
 uint32_t FC_Planner_GetOccupied(float *out_ne, uint32_t max_cells);
 
+/* Cost-to-go to a goal for the MPC fallback: grid Dijkstra on the raw map where
+ * only cells closer than min_clear_m to an occupied cell are blocked (not the
+ * inflated margin). False if the goal is off the map. GoalCost returns metres,
+ * INFINITY where the goal cannot be reached. Shares memory with the route
+ * search: rebuild after any FC_Planner_Plan. */
+bool FC_Planner_GoalField(float goal_n, float goal_e, float min_clear_m);
+float FC_Planner_GoalCost(float n, float e);
+
 #ifdef __cplusplus
 }
 #endif
