@@ -138,7 +138,9 @@ the Gazebo SIL (`controller/px4_x500.py` loads them via ctypes):
 | `fc_mixer` | Control allocator with `CA_ROTOR*` geometry, pseudo-inverse, desaturation |
 | `fc_land` | Land detector (freefall → ground_contact → maybe_landed → landed) |
 | `fc_guard` | STAB/RECOVER/teleport guard, per-axis thresholds + trigger time |
-| `fc_mission` | Mission navigator (TAKEOFF/WAYPOINT/LOITER/RTL/LAND) |
+| `fc_mission` | Mission navigator (TAKEOFF/WAYPOINT/LOITER/RTL/LAND), Bezier corner rounding, jerk-limited setpoint smoother |
+| `fc_planner` | 2-D occupancy map from lidar, Hybrid A* route search, elastic-band route tightening |
+| `fc_avoid` | Obstacle avoidance: repulsion field, re-planning, narrow-gap fallback, "no path" decisions |
 
 `imu_icm42688` + `imu_port_spi` drive the two ICM-42688 over SPI with polling (the board
 exposes no DRDY/INT net); `flight_controller` owns the pipeline, health flags and the
@@ -200,6 +202,23 @@ python3 tools/analyze_flight.py gazebo_sim/logs/flight-*.csv
 
 Mission commands are MAVLink codes: 22 TAKEOFF, 16 WAYPOINT, 18 LOITER_TURNS,
 19 LOITER_TIME, 20 RTL, 21 LAND.
+
+### QGC missions with obstacle avoidance (simulation only)
+
+```bash
+bash gazebo_sim/run_gazebo_gui.sh          # world + GUI
+bash gazebo_sim/run_qgc_sitl.sh            # simulated vehicle on UDP 14550 for QGC
+# in QGC > Analyze Tools > MAVLink Console:
+mission load straight; arm; mode mission
+```
+
+The lidar fills an occupancy map, Hybrid A* finds a route around what it sees, an elastic
+band pulls the route tight, and a repulsion field pushes the setpoint away from close
+obstacles. Each new route is sent back to QGC. When no route exists the drone holds and QGC
+picks one of four choices (1 retry, 2 land here, 3 back to the start of the leg, 4 return
+home and land). Details, console commands
+and measured results: [gazebo_sim/README.md](gazebo_sim/README.md#obstacle-avoidance).
+All of this has been verified in Gazebo only, not on the real board.
 
 ## Flash via ST-Link
 

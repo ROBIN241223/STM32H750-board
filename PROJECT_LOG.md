@@ -2107,3 +2107,43 @@ bash gazebo_sim/run_qgc_sitl.sh
   - Kiểm tra planner offline (bản đồ dựng từ world): lề 1,5 m không có đường; lề 1,0 m có
     đường dài 38,3 m. **Chưa bay thử.**
   - Hình trụ chỉ có trong world đang chạy, chưa lưu vào `obstacle_course.world.sdf`.
+
+### Bổ sung — bộ làm mượt setpoint có giới hạn jerk (cùng ngày)
+
+**Đã triển khai**
+- `fc_mission.c`: `FC_Mission_Update` = navigator thô (`update_raw`) + `smooth_xy`.
+  - Bộ bám phân tầng: sai số vị trí → hiệu chỉnh vận tốc (≤ 1,5 m/s, KP 1,2) → gia tốc
+    (KV 4) + gia tốc feed-forward thô.
+  - Giới hạn: |a| ≤ max(acc_xy, |a_ff|) + 1 m/s²; gia tốc lọc bậc 1 (8 1/s), jerk ≤ 8 m/s³;
+    vận tốc ≤ tốc độ hành trình.
+  - Chặng loiter đi thẳng qua (vòng tròn giải tích đã mượt). Điểm dừng chỉ coi là tới khi
+    setpoint đã đứng yên (`smoother_settled`), nên chuyển sang loiter không bị nhảy.
+  - Lực đẩy vẫn cộng sau bộ làm mượt, phản ứng an toàn không bị trễ.
+- Lý do: phân tích đoạn né cho thấy 78% năng lượng jerk đến từ 2 lần re-plan, khi vận
+  tốc feed-forward đổi hướng tức thì (jerk ~100 m/s³).
+- Test mới `test_mission_replan_jerk_bounded` (rẽ 90° ở 3 m/s): jerk max 8,0 m/s³.
+  - Ngưỡng `test_mission_detour_corner_rounding` hạ cận dưới từ 0,3 xuống 0,2 m, vì
+    setpoint trễ hơi ra ngoài cung (đo được 0,30 m).
+  - Toàn bộ test C đều qua.
+- README và `gazebo_sim/README.md`: thêm mô tả pipeline né, lệnh console, kết quả đo.
+
+**Đã kiểm chứng (Gazebo SIL; lidar, vật cản là mô phỏng)**
+- 4 chuyến headless (2 `straight`, 2 `square_circle`): đều tới đích, hạ cánh, 0 kẹt,
+  0 lần bộ chống lật can thiệp. Khoảng cách tòa nhà 1,40–2,10 m, nghiêng tối đa 15,9–18,6°.
+- Jerk setpoint (toàn chuyến, trên 2 m): đỉnh giảm từ 68,7–103,9 xuống 16,8–16,9 m/s³.
+  - p99 tăng từ khoảng 7,5 lên 11,8–13,4: các cú giật được trải thành jerk vừa phải.
+  - Trung vị không đổi.
+- `cylinder2` (headless): tới đích (lệch 0,01 m), về Home và hạ cánh. Đường 186 m, 14 lần
+  re-plan: bản đồ ban đầu trống, nên tuyến đầu tiên đi về phía đông đến khi lidar thấy tòa nhà.
+- `cylinder` (GUI): **bị chặn** tại N 31,69 / E −5,98 và giữ vị trí đúng thiết kế.
+  - Lidar thấy khe giữa hai tòa nhà chỉ rộng khoảng 2 m trống (hàng ô chiếm ở N 30,25 và
+    32,75), nhỏ hơn 2 × lề tối thiểu 1,0 m.
+  - Phát lại bản đồ ghi được: cả lề 1,5 m và 1,0 m đều không có đường. Bản đồ dựng từ world
+    lúc trước cho đường 38,3 m, tức lidar thấy khe hẹp hơn hình học trong world.
+  - Đã gửi RTL; drone về Home và hạ cánh an toàn.
+- `straight` (GUI, bản có làm mượt): tới đích và hạ cánh, 7 lần re-plan, 0 kẹt. Cách tòa
+  nhà 1,51 m, nghiêng tối đa 17,6°, đỉnh jerk 16,3 m/s³.
+
+**Chưa kiểm chứng / còn tồn tại**
+- Bay tới hình trụ thứ nhất cần lề nhỏ hơn 1,0 m; chưa đổi lề, chờ người dùng quyết định.
+- Bộ làm mượt chưa chạy trên board thật.

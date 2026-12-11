@@ -92,6 +92,10 @@ typedef struct {
     float blend_t;         /* Bezier parameter of the corner, 0..1 */
     float blend_p0[2];     /* corner entry on the incoming leg (N, E) */
     float blend_p2[2];     /* corner exit on the outgoing leg (N, E) */
+    uint32_t sm_init;      /* 1 once the horizontal smoother tracks the reference */
+    float sm_p[2];         /* smoothed horizontal setpoint: position (N, E) */
+    float sm_v[2];         /* velocity */
+    float sm_a[2];         /* acceleration */
 } fc_mission_t;
 
 #ifdef __cplusplus

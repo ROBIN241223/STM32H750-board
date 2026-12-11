@@ -464,6 +464,8 @@ class Mission(ctypes.Structure):
         ('leg_start_x', ctypes.c_float), ('leg_start_y', ctypes.c_float),
         ('blending', ctypes.c_uint32), ('blend_t', ctypes.c_float),
         ('blend_p0', ctypes.c_float * 2), ('blend_p2', ctypes.c_float * 2),
+        ('sm_init', ctypes.c_uint32), ('sm_p', ctypes.c_float * 2),
+        ('sm_v', ctypes.c_float * 2), ('sm_a', ctypes.c_float * 2),
     ]
 
 

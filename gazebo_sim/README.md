@@ -96,6 +96,61 @@ The launch starts Gazebo, the ROS-Gazebo bridge, and the motor adapter. It does 
 `stm32_bridge`, because that node requires a real serial device. Note that the launch path
 still targets the old `quadcopter` topic names — see "Known issue" at the end of this file.
 
+## Obstacle avoidance
+
+Enabled by default (`GZ_AVOID=0` turns it off). The pipeline runs in the C firmware sources
+(`fc_planner.c`, `fc_avoid.c`, `fc_mission.c`), called each control step:
+
+1. **Map**: lidar returns (15 m range) mark cells of a 160 x 160 grid at 0.5 m. A cell needs
+   two hits to count as occupied, so single noisy returns are ignored. Occupied cells are
+   inflated by a 1.5 m safety margin (`GZ_AVOID_INFLATE`).
+2. **Route search**: Hybrid A* over position and 16 headings with a 2.5 m turn radius, so
+   routes are flyable. It starts from the current direction of motion. If the normal
+   margin has no route, or only a much longer one, a 1.0 m margin is tried for narrow gaps.
+3. **Elastic band**: the route is pulled tight while keeping its clearance, removing
+   detour zig-zags. A route that starts inside the margin may only move away from obstacles.
+4. **Repulsion field**: setpoints closer than 2.5 m to an obstacle get a push
+   `K (1/d - 1/R) / d^2` (at most 1.2 m, filtered with tau 0.4 s), like two like poles of a magnet repelling.
+5. **Smooth motion**: detour corners are rounded with a Bezier curve and taken at speed,
+   and a jerk-limited tracker (|a| <= acc + 1 m/s^2, jerk <= 8 m/s^3) follows the reference,
+   so a re-plan no longer makes the velocity setpoint jump.
+
+The route being flown (green line), the repulsion push (red arrow) and the mapped obstacle
+cells (orange) are drawn in the Gazebo GUI (`GZ_VIZ=0` hides them). Every re-plan is
+uploaded to QGC as the new mission. When no route exists the drone holds position and
+QGC is asked to choose: 1 retry, 2 land here, 3 back to the start of the leg, 4 return
+home and land.
+
+### MAVLink Console commands
+
+Typed in QGC > Analyze Tools > MAVLink Console; several commands can be joined with `;`.
+
+| Command | Action |
+|---------|--------|
+| `help`, `version`, `status` | Info |
+| `arm`, `disarm`, `takeoff [ALT]`, `land`, `rtl` | Vehicle |
+| `mode mission` / `mode hold` | Flight mode |
+| `mission load NAME` | Load `gazebo_sim/missions/NAME.plan` and send it to QGC |
+| `goto N E [ALT]` | Fly to a local point (m from home) with avoidance |
+| `show attitude\|position\|sensors\|motors\|mission\|obstacles` | Read-outs |
+| `param show [NAME]`, `param set NAME VALUE` | Parameters |
+| `avoid` | Avoidance status: re-plans, occupied cells, nearest obstacle, push |
+
+Bundled plans: `straight`, `square_circle`, `cylinder`, `cylinder2` (the last two fly to
+the cylinders placed in the world).
+
+### Measured results (Gazebo, 11/12/2026)
+
+| Flights | Result |
+|---------|--------|
+| 4 headless, jerk-limited smoother | all reached the goal and landed, 0 blocked, 0 guard events; closest building 1.40 to 2.10 m |
+| jerk peak, old vs smoothed | 69 to 104 m/s^3 down to 17 m/s^3 (p99 rose from about 7.5 to about 12.5) |
+| `cylinder2` | reached the target (0.01 m), 186 m path, 14 re-plans: the map starts empty, so the first route goes east until the lidar sees the buildings |
+| `straight` (GUI) | reached the goal and landed, 7 re-plans, closest building 1.51 m, jerk peak 16.3 m/s^3 |
+| `cylinder` (GUI) | blocked in the gap: the lidar sees the gap between the buildings as about 2 m of free space, less than twice the 1.0 m minimum margin, so the drone held and asked QGC; RTL landed it safely |
+
+These are simulation results only. Nothing here has been flown on the real board.
+
 ## 3D world and drone model
 
 The default world is `worlds/test.world.sdf`. It contains:
@@ -196,7 +251,8 @@ mechanical parameters.
 
 It is, however, firmware-in-the-loop for the control law: `controller/px4_x500.py` builds the
 same `Core/Src/fc_*.c` sources into a shared library and calls them through `ctypes`, so the
-estimator, attitude/rate controllers, mixer, land detector, guard and mission navigator under
+estimator, attitude/rate controllers, mixer, land detector, guard, mission navigator, planner
+and avoidance under
 test are the firmware sources, not a Python re-implementation. The Python side only supplies
 sensors, ground-truth pose for logging, and the failsafe actions the firmware cannot perform
 itself (teleport back to the pad).

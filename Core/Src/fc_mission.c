@@ -143,6 +143,7 @@ bool FC_Mission_Start(fc_mission_t *mission, const fc_estimator_state_t *state)
     mission->active = 1U;
     mission->mission_t = 0.0f;
     reset_leg(mission);
+    mission->sm_init = 0U;          /* smoother restarts from the vehicle state */
     if (state != NULL) {
         mission->ref_alt = -state->pos_ned[2];
         if (mission->ref_alt < 0.0f) { mission->ref_alt = 0.0f; }
@@ -364,7 +365,17 @@ static float move_ref(const fc_mission_config_t *config, fc_mission_t *mission,
     return d - step;
 }
 
-bool FC_Mission_Update(const fc_mission_config_t *config, fc_mission_t *mission,
+/* the smoothed setpoint has arrived on the (stopped) reference */
+static bool smoother_settled(const fc_mission_t *mission)
+{
+    if (mission->sm_init == 0U) {
+        return true;
+    }
+    return (hypotf(mission->sm_p[0] - mission->ref_x, mission->sm_p[1] - mission->ref_y) < 0.05f) &&
+           (hypotf(mission->sm_v[0], mission->sm_v[1]) < 0.1f);
+}
+
+static bool update_raw(const fc_mission_config_t *config, fc_mission_t *mission,
                        const fc_estimator_state_t *state, float dt, fc_position_setpoint_t *sp)
 {
     if ((mission == NULL) || (sp == NULL) || (mission->active == 0U)) {
@@ -649,7 +660,7 @@ bool FC_Mission_Update(const fc_mission_config_t *config, fc_mission_t *mission,
         if ((it->cmd == FC_MISSION_NAV_WAYPOINT) && (it->p2 > accept)) {
             accept = it->p2;   /* MAV_CMD_NAV_WAYPOINT param2: acceptance radius */
         }
-        const bool xy_ok = (dxy <= accept) && (ref_d < 1e-3f);
+        const bool xy_ok = (dxy <= accept) && (ref_d < 1e-3f) && smoother_settled(mission);
         const bool z_ok = dz <= config->alt_accept;
         float hold_target = 0.0f;
 
@@ -694,5 +705,114 @@ bool FC_Mission_Update(const fc_mission_config_t *config, fc_mission_t *mission,
         sp->yaw_ned = state->yaw_rad;
     }
 
+    return true;
+}
+
+/* Jerk-limited smoothing of the horizontal setpoint. The navigator's raw
+ * reference turns instantly where a route is re-planned (and starts / stops
+ * with a step in acceleration); fed straight to the position controller that
+ * becomes an acceleration step, i.e. a jerk spike. Here a second-order
+ * tracker follows the raw reference -- cascaded, so it stays stable when
+ * the limits saturate: position error -> bounded velocity correction ->
+ * acceleration (+ the raw acceleration feed-forward) -- with
+ * |a| <= acc_xy + FC_MISSION_SMOOTH_ACC_MARGIN and |da/dt| <= FC_MISSION_JERK;
+ * its position / velocity / acceleration become the setpoint. */
+#define FC_MISSION_SMOOTH_KP         1.2f   /* position loop (1/s) */
+#define FC_MISSION_SMOOTH_KV         4.0f   /* velocity loop (1/s), >= 4 * KP: no overshoot */
+#define FC_MISSION_SMOOTH_VCORR      1.5f   /* max velocity correction (m/s) */
+#define FC_MISSION_SMOOTH_ACC_MARGIN 1.0f   /* m/s^2 above acc_xy */
+#define FC_MISSION_SMOOTH_KA         8.0f   /* acceleration filter (1/s): jerk = KA * da */
+#define FC_MISSION_JERK              8.0f   /* hard jerk cap (m/s^3) */
+
+static void smooth_xy(const fc_mission_config_t *config, fc_mission_t *mission,
+                      const fc_estimator_state_t *state, float dt, fc_position_setpoint_t *sp)
+{
+    if ((mission->sm_init == 0U) || !(dt > 0.0f)) {
+        mission->sm_init = 1U;
+        for (int i = 0; i < 2; i++) {
+            mission->sm_p[i] = sp->position_ned[i];
+            mission->sm_v[i] = isfinite(state->vel_ned[i]) ? state->vel_ned[i] : 0.0f;
+            mission->sm_a[i] = 0.0f;
+        }
+        return;
+    }
+    const uint32_t cmd = mission->items[mission->index].cmd;
+    if ((cmd == FC_MISSION_NAV_LOITER_TURNS) || (cmd == FC_MISSION_NAV_LOITER_TIME)) {
+        /* the circle is analytic and smooth already: pass it through. The leg
+         * before ended settled on a stop point (see smoother_settled), so the
+         * hand-over does not jump. */
+        for (int i = 0; i < 2; i++) {
+            mission->sm_p[i] = sp->position_ned[i];
+            mission->sm_v[i] = sp->velocity_ned[i];
+            mission->sm_a[i] = isfinite(sp->acceleration_ned[i]) ? sp->acceleration_ned[i] : 0.0f;
+        }
+        return;
+    }
+    /* the raw feed-forward (circle) always fits, with margin left to correct */
+    const float affn = hypotf(isfinite(sp->acceleration_ned[0]) ? sp->acceleration_ned[0] : 0.0f,
+                              isfinite(sp->acceleration_ned[1]) ? sp->acceleration_ned[1] : 0.0f);
+    const float amax = fmaxf(config->acc_xy, affn) + FC_MISSION_SMOOTH_ACC_MARGIN;
+    float vc[2] = { FC_MISSION_SMOOTH_KP * (sp->position_ned[0] - mission->sm_p[0]),
+                    FC_MISSION_SMOOTH_KP * (sp->position_ned[1] - mission->sm_p[1]) };
+    const float vcn = sqrtf(vc[0] * vc[0] + vc[1] * vc[1]);
+    if (vcn > FC_MISSION_SMOOTH_VCORR) {
+        vc[0] *= FC_MISSION_SMOOTH_VCORR / vcn;
+        vc[1] *= FC_MISSION_SMOOTH_VCORR / vcn;
+    }
+    /* commanded velocity: reference + correction, never above the cruise speed */
+    float vcmd[2] = { sp->velocity_ned[0] + vc[0], sp->velocity_ned[1] + vc[1] };
+    const float vmax = fmaxf(config->cruise_speed, hypotf(sp->velocity_ned[0], sp->velocity_ned[1]));
+    const float vcmdn = hypotf(vcmd[0], vcmd[1]);
+    if (vcmdn > vmax) {
+        vcmd[0] *= vmax / vcmdn;
+        vcmd[1] *= vmax / vcmdn;
+    }
+    float ad[2];
+    for (int i = 0; i < 2; i++) {
+        const float aff = isfinite(sp->acceleration_ned[i]) ? sp->acceleration_ned[i] : 0.0f;
+        ad[i] = aff + FC_MISSION_SMOOTH_KV * (vcmd[i] - mission->sm_v[i]);
+    }
+    const float an = sqrtf(ad[0] * ad[0] + ad[1] * ad[1]);
+    if (an > amax) {
+        ad[0] *= amax / an;
+        ad[1] *= amax / an;
+    }
+    /* first-order acceleration filter (linear: no limit cycle), then a cap */
+    float da[2] = { FC_MISSION_SMOOTH_KA * dt * (ad[0] - mission->sm_a[0]),
+                    FC_MISSION_SMOOTH_KA * dt * (ad[1] - mission->sm_a[1]) };
+    const float dn = sqrtf(da[0] * da[0] + da[1] * da[1]);
+    const float dmax = FC_MISSION_JERK * dt;
+    if (dn > dmax) {
+        da[0] *= dmax / dn;
+        da[1] *= dmax / dn;
+    }
+    for (int i = 0; i < 2; i++) {
+        mission->sm_a[i] += da[i];
+        mission->sm_p[i] += mission->sm_v[i] * dt + 0.5f * mission->sm_a[i] * dt * dt;
+        mission->sm_v[i] += mission->sm_a[i] * dt;
+    }
+    const float vn = hypotf(mission->sm_v[0], mission->sm_v[1]);
+    if (vn > vmax) {
+        mission->sm_v[0] *= vmax / vn;
+        mission->sm_v[1] *= vmax / vn;
+    }
+    for (int i = 0; i < 2; i++) {
+        sp->position_ned[i] = mission->sm_p[i];
+        sp->velocity_ned[i] = mission->sm_v[i];
+        sp->acceleration_ned[i] = mission->sm_a[i];
+    }
+}
+
+bool FC_Mission_Update(const fc_mission_config_t *config, fc_mission_t *mission,
+                       const fc_estimator_state_t *state, float dt, fc_position_setpoint_t *sp)
+{
+    if (!update_raw(config, mission, state, dt, sp)) {
+        return false;
+    }
+    if (mission->active == 0U) {
+        mission->sm_init = 0U;      /* finished: frozen on the ground, restart from rest */
+        return true;
+    }
+    smooth_xy(config, mission, state, dt, sp);
     return true;
 }

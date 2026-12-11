@@ -1996,6 +1996,54 @@ static void test_planner_no_shortcut_through_wall(void)
     printf("test_planner_no_shortcut_through_wall: closest to building %.2f m OK\n", worst);
 }
 
+/* a re-plan that turns the route 90 deg at cruise speed: the jerk-limited
+ * setpoint smoother keeps acceleration and jerk bounded (it was a step) */
+static void test_mission_replan_jerk_bounded(void)
+{
+    fc_mission_config_t cfg;
+    fc_mission_t m;
+    fc_estimator_state_t st;
+    fc_position_setpoint_t sp;
+    const float dt = 0.02f;
+    FC_Mission_ConfigDefault(&cfg);
+    cfg.cruise_speed = 3.0f;
+    memset(&st, 0, sizeof(st));
+    st.pos_valid = 1U;
+    st.pos_ned[2] = -5.0f;
+    FC_Mission_Init(&m);
+    assert(FC_Mission_Append(&m, FC_MISSION_NAV_WAYPOINT, 0, 0, 0, NAN, 0, 0, 5.0f));
+    assert(FC_Mission_Append(&m, FC_MISSION_NAV_WAYPOINT, 0, 0, 0, NAN, 40.0f, 0, 5.0f));
+    assert(FC_Mission_Start(&m, &st));
+    float a_prev[2] = { 0.0f, 0.0f };
+    float jmax = 0.0f, amax = 0.0f, t = 0.0f;
+    bool replanned = false;
+    while (FC_Mission_Active(&m) && (t < 40.0f)) {
+        if (!replanned && (FC_Mission_Index(&m) == 1U) && (st.pos_ned[0] > 12.0f)) {
+            m.items[1].x = st.pos_ned[0];        /* route now turns east, 90 deg */
+            m.items[1].y = 15.0f;
+            FC_Mission_RestartLeg(&m);
+            replanned = true;
+        }
+        assert(FC_Mission_Update(&cfg, &m, &st, dt, &sp));
+        if ((t > 0.0f) && FC_Mission_Active(&m)) {   /* (the last step parks the vehicle) */
+            const float j = hypotf(sp.acceleration_ned[0] - a_prev[0], sp.acceleration_ned[1] - a_prev[1]) / dt;
+            jmax = fmaxf(jmax, j);
+        }
+        amax = fmaxf(amax, hypotf(sp.acceleration_ned[0], sp.acceleration_ned[1]));
+        a_prev[0] = sp.acceleration_ned[0];
+        a_prev[1] = sp.acceleration_ned[1];
+        st.pos_ned[0] = sp.position_ned[0];
+        st.pos_ned[1] = sp.position_ned[1];
+        st.vel_ned[0] = sp.velocity_ned[0];
+        st.vel_ned[1] = sp.velocity_ned[1];
+        t += dt;
+    }
+    assert(replanned);
+    assert(jmax <= 8.0f + 1e-3f);                   /* FC_MISSION_JERK */
+    assert(amax <= cfg.acc_xy + 1.0f + 1e-3f);      /* acc_xy + margin */
+    printf("test_mission_replan_jerk_bounded: jerk max %.1f m/s3, acc max %.2f m/s2 OK\n", jmax, amax);
+}
+
 /* detour corners are rounded (Bezier) at speed instead of stopped at */
 static void test_mission_detour_corner_rounding(void)
 {
@@ -2038,7 +2086,9 @@ static void test_mission_detour_corner_rounding(void)
     }
     assert(blended);
     assert(v_min_corner > 1.0f);       /* never stops at the corner */
-    assert(closest > 0.3f && closest < 0.7f);   /* rounded, but close to the planned corner */
+    /* rounded (does not pass through the corner point), but close to it; the
+     * setpoint smoother lags slightly to the outside of the curve */
+    assert(closest > 0.2f && closest < 0.7f);
     printf("test_mission_detour_corner_rounding: v_corner_min=%.2f m/s corner cut=%.2f m t=%.1f s OK\n",
            v_min_corner, closest, t);
 }
@@ -2117,6 +2167,7 @@ int main(void)
     test_planner_escape_keeps_clear();
     test_planner_no_shortcut_through_wall();
     test_mission_detour_corner_rounding();
+    test_mission_replan_jerk_bounded();
     test_mission_yaw();
     printf("ALL TESTS PASSED\n");
     return 0;
