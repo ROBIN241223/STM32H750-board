@@ -110,7 +110,10 @@ Enabled by default (`GZ_AVOID=0` turns it off). The pipeline runs in the C firmw
 3. **Elastic band**: the route is pulled tight while keeping its clearance, removing
    detour zig-zags. A route that starts inside the margin may only move away from obstacles.
 4. **Repulsion field**: setpoints closer than 2.5 m to an obstacle get a push
-   `K (1/d - 1/R) / d^2` (at most 1.2 m, filtered with tau 0.4 s), like two like poles of a magnet repelling.
+   `K (1/d - 1/R) / d^2` (at most 1.2 m), like two like poles of a magnet repelling. The push
+   is scaled by the slope of the distance field, so it fades out on the centre line of a
+   passage instead of flipping side to side. It goes through a critically damped
+   second-order filter whose rate is added to the velocity setpoint.
 5. **MPC fallback** (`fc_mpc.c`): when Hybrid A* has no route at either margin, a sampling
    MPC (cross-entropy method, 96 samples x 5 iterations) optimises the horizontal
    acceleration over a 6 s horizon on a double-integrator model (|a| <= 1.5 m/s^2,
@@ -120,9 +123,17 @@ Enabled by default (`GZ_AVOID=0` turns it off). The pipeline runs in the C firmw
    grid search is tried again on every re-solve. Within 2 m of the goal the vehicle flies
    straight in. If the MPC has no safe trajectory that gets closer, the drone holds and QGC
    is asked as before. The console `avoid` command shows which planner is active.
-6. **Tight-passage speed limit**: below 1.5 m clearance, here or 1.5 s ahead along the
+6. **When nothing reaches the goal**, in order:
+   - **Longer way round**: if Hybrid A* runs out of its search budget on a long detour, the
+     grid distance-to-goal over the whole map is walked downhill instead, then pulled tight
+     by the elastic band. For example, a 116 m route round a 60 m U-shaped wall.
+   - **Explore**: if no route exists on the map at all, the drone flies to the reachable
+     point closest to the goal and stops there for 0.5 s. On the way the lidar sees more,
+     and clears stale cells it can see through. Then it re-plans.
+   - Only when no reachable point is at least 1 m closer does it hold and ask QGC.
+7. **Tight-passage speed limit**: below 1.5 m clearance, here or 1.5 s ahead along the
    velocity, the route speed is capped at 1.0 m/s until clearance is back above 1.75 m.
-7. **Smooth motion**: detour corners are rounded with a Bezier curve and taken at speed,
+8. **Smooth motion**: detour corners are rounded with a Bezier curve and taken at speed,
    and a jerk-limited tracker (|a| <= acc + 1 m/s^2, jerk <= 8 m/s^3) follows the reference,
    so a re-plan no longer makes the velocity setpoint jump.
 
@@ -159,6 +170,7 @@ the cylinders placed in the world).
 | `cylinder2` | reached the target (0.01 m), 186 m path, 14 re-plans: the map starts empty, so the first route goes east until the lidar sees the buildings |
 | `straight` (GUI) | reached the goal and landed, 7 re-plans, closest building 1.51 m, jerk peak 16.3 m/s^3 |
 | `cylinder` (GUI, MPC fallback) | 3 runs reached the target (0.01 m) through the 3 m gap and landed, 0 blocked; 9 to 12 MPC solves; closest wall 1.03 / 0.85 m (true geometry); peak speed in the gap 1.94 m/s, 1.52 m/s with look-ahead braking (setpoint stays at 1.0 m/s, the excess is controller overshoot at the entrance) |
+| all three (GUI, final: second-order repulsion, braking fix) | all landed, 0 blocked; `cylinder` 0.07 m from the target, walls 1.25 / 1.21 m, gap speed 1.17 m/s; `straight` 1.51 m, `square_circle` 1.77 m; jerk peaks 15.6-17.4 m/s^3, RMS 3.1-3.3 (about the same as before the smoother: the rest is controller feedback, not the route) |
 | `straight`, `square_circle` (GUI, with the speed limit) | both landed, MPC not used, closest building 1.41 / 1.67 m |
 | `cylinder` (GUI, before the MPC) | blocked in the gap: the lidar sees the gap between the buildings as about 2 m of free space, less than twice the 1.0 m minimum margin, so the drone held and asked QGC; RTL landed it safely |
 

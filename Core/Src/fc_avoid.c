@@ -23,6 +23,9 @@ void FC_Avoid_Init(fc_avoid_t *avoid, float horizon_m)
     avoid->waiting = 0U;
     avoid->push_ned[0] = 0.0f;
     avoid->push_ned[1] = 0.0f;
+    avoid->push_v_ned[0] = 0.0f;
+    avoid->push_v_ned[1] = 0.0f;
+    avoid->explores = 0U;
     avoid->clearance_m = 25.5f;
     avoid->narrow = 0U;
     avoid->nominal_inflate_m = 0.0f;
@@ -284,6 +287,34 @@ uint32_t FC_Avoid_Update(fc_avoid_t *avoid, fc_mission_t *m,
         return avoid->status;
     }
     if (n < 1) {
+        /* no route to the goal on what is mapped so far: fly to the reachable
+         * point closest to it; the lidar sees more on the way and every leg
+         * re-plans, so another way round is found if there is one */
+        float xn;
+        float xe;
+        if (FC_Planner_ClosestReachable(pn, pe, gn, ge, FC_AVOID_EXPLORE_GAIN_M, &xn, &xe)) {
+            float xp[2 * FC_PLANNER_MAX_PTS];
+            const int nx = plan_route(avoid, pn, pe, motion_heading(state), xn, xe, xp);
+            if (nx >= 1) {
+                remove_detours_at(m, m->index);
+                const uint32_t k = insert_detours(m, m->index, xp, nx, galt, 0);
+                if (k > 0U) {
+                    /* stop on it (no corner rounding into the blocked leg) and
+                     * look around before planning on */
+                    m->items[m->index + k - 1U].p1 = FC_AVOID_EXPLORE_HOLD_S;
+                }
+                m->revision++;
+                FC_Mission_RestartLeg(m);
+                avoid->mpc = 0U;
+                avoid->replans++;
+                avoid->explores++;
+                avoid->timer_s = -FC_AVOID_REPLAN_HOLDOFF_S;
+                avoid->status = FC_AVOID_REPLANNED;
+                return avoid->status;
+            }
+        }
+    }
+    if (n < 1) {
         FC_Mission_Pause(m, true);
         avoid->waiting = 1U;
         avoid->status = FC_AVOID_BLOCKED;
@@ -390,12 +421,26 @@ void FC_Avoid_Repulse(fc_avoid_t *avoid, const fc_estimator_state_t *state,
         const float dd = (d > 0.3f) ? d : 0.3f;
         float mag = FC_AVOID_REPEL_K * (1.0f / dd - 1.0f / FC_AVOID_REPEL_R_M) / (dd * dd);
         if (mag > FC_AVOID_REPEL_MAX_M) { mag = FC_AVOID_REPEL_MAX_M; }
-        tn = mag * gn;
-        te = mag * ge;
+        /* slope of the distance field: ~1 beside one obstacle, ~0 on the
+         * ridge between two (the side of the nearest one flips there) */
+        const float h = 0.25f;
+        const float sn = FC_Planner_Distance(state->pos_ned[0] + h, state->pos_ned[1], NULL, NULL) -
+                         FC_Planner_Distance(state->pos_ned[0] - h, state->pos_ned[1], NULL, NULL);
+        const float se = FC_Planner_Distance(state->pos_ned[0], state->pos_ned[1] + h, NULL, NULL) -
+                         FC_Planner_Distance(state->pos_ned[0], state->pos_ned[1] - h, NULL, NULL);
+        const float slope = fminf(1.0f, sqrtf(sn * sn + se * se) / (2.0f * h));
+        tn = mag * slope * gn;
+        te = mag * slope * ge;
     }
-    const float a = dt / (FC_AVOID_REPEL_TAU_S + dt);
-    avoid->push_ned[0] += a * (tn - avoid->push_ned[0]);
-    avoid->push_ned[1] += a * (te - avoid->push_ned[1]);
-    sp->position_ned[0] += avoid->push_ned[0];
-    sp->position_ned[1] += avoid->push_ned[1];
+    const float w = FC_AVOID_REPEL_W_RAD_S;
+    for (int i = 0; i < 2; i++) {
+        const float tgt = (i == 0) ? tn : te;
+        const float acc = w * w * (tgt - avoid->push_ned[i]) - 2.0f * w * avoid->push_v_ned[i];
+        avoid->push_v_ned[i] += acc * dt;
+        avoid->push_ned[i] += avoid->push_v_ned[i] * dt;
+        sp->position_ned[i] += avoid->push_ned[i];
+        if (isfinite(sp->velocity_ned[i])) {
+            sp->velocity_ned[i] += avoid->push_v_ned[i];
+        }
+    }
 }

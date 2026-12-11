@@ -807,10 +807,14 @@ static void smooth_xy(const fc_mission_config_t *config, fc_mission_t *mission,
         mission->sm_p[i] += mission->sm_v[i] * dt + 0.5f * mission->sm_a[i] * dt * dt;
         mission->sm_v[i] += mission->sm_a[i] * dt;
     }
+    /* hard clamp only at the cruise speed (constant): a lower leg or passage
+     * limit is reached by braking within the acceleration / jerk limits,
+     * clamping to it would step the velocity */
+    const float vhard = fmaxf(config->cruise_speed, hypotf(sp->velocity_ned[0], sp->velocity_ned[1]));
     const float vn = hypotf(mission->sm_v[0], mission->sm_v[1]);
-    if (vn > vmax) {
-        mission->sm_v[0] *= vmax / vn;
-        mission->sm_v[1] *= vmax / vn;
+    if (vn > vhard) {
+        mission->sm_v[0] *= vhard / vn;
+        mission->sm_v[1] *= vhard / vn;
     }
     for (int i = 0; i < 2; i++) {
         sp->position_ned[i] = mission->sm_p[i];

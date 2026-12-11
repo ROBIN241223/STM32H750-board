@@ -2198,3 +2198,33 @@ bash gazebo_sim/run_qgc_sitl.sh
 - Tốc độ thật vẫn vượt 1,0 m/s ở miệng khe do bộ điều khiển vị trí vọt lố.
 - Khoảng cách 0,85 m tới tường đủ cho thân x500 (0,35 m) nhưng sát; mới bay 3 lần.
 - Thời gian giải MPC trên STM32H750 chưa đo.
+
+### Bổ sung — đường vòng dự phòng, tự khám phá, sửa jerk (cùng ngày)
+
+**Đã triển khai**
+- Đường vòng dài hơn (`fc_planner.c`, `grid_route`): khi Hybrid A* hết ngân sách 6144 nút
+  hoặc không có nút tới đích, planner đi xuống theo bảng Dijkstra khoảng cách-tới-đích (đã có
+  cho toàn bản đồ), rồi qua elastic band và simplify. Phần hoàn thiện đường được tách thành
+  `finish_route`, dùng chung.
+- Tự khám phá (`FC_Planner_ClosestReachable`, `fc_avoid.c`): khi A* và MPC đều không có đường,
+  drone tự bay tới điểm tới được gần đích nhất (phải gần hơn ít nhất 1 m) và dừng 0,5 s.
+  Lidar thấy thêm và xoá ô cũ khi tia đi xuyên qua, rồi drone lập lại đường. Chỉ khi không còn
+  điểm nào gần hơn mới hỏi QGC.
+- Sửa jerk do giới hạn tốc độ: bộ làm mượt từng kẹp cứng vận tốc khi giới hạn khe hẹp bật,
+  ví dụ 2,94 → 1,00 m/s trong một bước, gây jerk 49–72 m/s³ trong log. Giờ chỉ kẹp cứng ở tốc
+  độ hành trình; giới hạn thấp hơn đạt được bằng phanh có giới hạn.
+- Lực đẩy: lọc bậc 2 tắt hẳn (ω 2,5 rad/s), cộng vận tốc vào setpoint; độ lớn nhân với độ dốc
+  trường khoảng cách, nên về 0 ở đường giữa khe thay vì đổi bên liên tục.
+- Test mới: `test_avoid_explore_finds_way` (ô cũ bịt khe; drone tự tới gần, lidar xoá ô, vào đích
+  sau 8,5 s), `test_avoid_mpc_no_route_blocks` (hộp kín: khám phá tới cách tường 2 m rồi hỏi),
+  `test_planner_long_way_round` (chữ U 60 m: trước sửa trả −1, sau sửa ra đường 115,9 m, cách
+  tường ≥ 2,06 m), và kiểm tra jerk ≤ 8 trong test khe.
+
+**Đã kiểm chứng (Gazebo GUI, bản có lực đẩy bậc 2 và sửa phanh, chưa có `grid_route`)**
+- `cylinder`: tới cách hình trụ 0,07 m, MPC giải 7 lần. Cách tòa nhà 1,25 / 1,21 m (trước
+  0,50–1,03 m); tốc độ trong khe tối đa 1,17 m/s (trước 1,52–1,94 m/s).
+- `straight` 1,51 m, `square_circle` 1,77 m; cả ba hạ cánh, 0 kẹt.
+- Jerk gia tốc lệnh: đỉnh 15,6–17,4 m/s³ (bản gốc 68,7–108,3). RMS 3,1–3,3 (bản gốc 3,0–4,1),
+  p99 11,8–12,9 (bản gốc 7,5–10,1). Thành phần chậm (> 0,5 s) RMS 2,4–2,5 (bản gốc 1,7–2,3).
+  Vậy độ mượt theo RMS và p99 **chưa tốt hơn**; phần còn lại chủ yếu là phản hồi bộ điều khiển
+  (bay thẳng không vật cản vẫn ở mức RMS khoảng 4).

@@ -82,6 +82,13 @@ uint32_t FC_Planner_GetOccupied(float *out_ne, uint32_t max_cells);
  * INFINITY where the goal cannot be reached. Shares memory with the route
  * search: rebuild after any FC_Planner_Plan. */
 bool FC_Planner_GoalField(float goal_n, float goal_e, float min_clear_m);
+
+/* Closest point to the goal the vehicle can reach from (n0, e0) on the current
+ * map (cells outside the planner margin), for when the goal itself cannot be
+ * reached: flying there shows the lidar more of the area. False when no
+ * reachable cell is at least min_gain_m closer to the goal than the start. */
+bool FC_Planner_ClosestReachable(float n0, float e0, float goal_n, float goal_e,
+                                 float min_gain_m, float *out_n, float *out_e);
 float FC_Planner_GoalCost(float n, float e);
 
 #ifdef __cplusplus

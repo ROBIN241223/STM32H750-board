@@ -2050,9 +2050,16 @@ static void test_avoid_mpc_through_gap(void)
     float vmax_gap = 0.0f;
     bool reached = false;
     bool out_again = false;
+    float jmax = 0.0f;
+    float a_prev[2] = { 0.0f, 0.0f };
     while (FC_Mission_Active(&m) && (t < 90.0f)) {
         assert(FC_Avoid_Update(&av, &m, &st, dt) != FC_AVOID_BLOCKED);
         assert(FC_Mission_Update(&cfg, &m, &st, dt, &sp));
+        if (t > 0.0f) {
+            jmax = fmaxf(jmax, hypotf(sp.acceleration_ned[0] - a_prev[0], sp.acceleration_ned[1] - a_prev[1]) / dt);
+        }
+        a_prev[0] = sp.acceleration_ned[0];
+        a_prev[1] = sp.acceleration_ned[1];
         st.vel_ned[0] = (sp.position_ned[0] - st.pos_ned[0]) / dt;
         st.vel_ned[1] = (sp.position_ned[1] - st.pos_ned[1]) / dt;
         st.pos_ned[0] = sp.position_ned[0];
@@ -2074,18 +2081,139 @@ static void test_avoid_mpc_through_gap(void)
     assert(out_again);
     assert(av.mpc_plans >= 1U);
     assert(min_clear >= FC_MPC_HARD_CLEAR_M);
+    assert(jmax <= 8.0f + 1e-3f);                   /* the speed cap brakes, it does not step */
     assert(vmax_gap <= FC_MISSION_SLOW_SPEED + 0.05f);
-    printf("test_avoid_mpc_through_gap: %u MPC solves, clearance %.2f m, speed %.2f m/s, t=%.1f s OK\n",
-           av.mpc_plans, min_clear, vmax_gap, t);
+    printf("test_avoid_mpc_through_gap: %u MPC solves, clearance %.2f m, speed %.2f m/s, jerk max %.1f, t=%.1f s OK\n",
+           av.mpc_plans, min_clear, vmax_gap, jmax, t);
 }
 
-/* a goal inside a closed box: neither the grid search nor the MPC has a route,
- * so the vehicle still holds and asks the GCS */
-static void test_avoid_mpc_no_route_blocks(void)
+/* The straight way is closed by a 60 m U-shaped wall: the route is a 100+ m
+ * detour round the end of it. Hybrid A* runs out of its node budget on that;
+ * the grid fallback still returns the longer way, and it crosses no wall. */
+static void test_planner_long_way_round(void)
 {
+    FC_Planner_Init(0.0f, 0.0f, 1.5f);
+    for (float e = -30.25f; e <= 30.3f; e += 0.5f) {
+        mark_cell(10.25f, e);
+    }
+    for (float n = -25.25f; n <= 10.3f; n += 0.5f) {
+        mark_cell(n, -30.25f);
+        mark_cell(n, 30.25f);
+    }
+    float p[2 * FC_PLANNER_MAX_PTS];
+    const int k = FC_Planner_Plan(0.0f, 0.0f, NAN, 20.0f, 0.0f, p, FC_PLANNER_MAX_PTS);
+    assert(k >= 2);
+    float len = 0.0f;
+    float pn = 0.0f;
+    float pe = 0.0f;
+    float closest = 1e9f;
+    for (int i = 0; i < k; i++) {
+        for (int q = 1; q <= 100; q++) {
+            const float t = (float)q / 100.0f;
+            closest = fminf(closest, FC_Planner_Distance(pn + t * (p[2 * i] - pn), pe + t * (p[2 * i + 1] - pe), NULL, NULL));
+        }
+        len += hypotf(p[2 * i] - pn, p[2 * i + 1] - pe);
+        pn = p[2 * i];
+        pe = p[2 * i + 1];
+    }
+    assert(len > 60.0f);                              /* really the long way */
+    assert(closest > 1.0f);                           /* never through or along a wall */
+    assert(NEAR(pn, 20.0f, 1e-3f) && NEAR(pe, 0.0f, 1e-3f));
+    printf("test_planner_long_way_round: %d pts, %.1f m, closest wall %.2f m OK\n", k, len, closest);
+}
+
+/* true world of the explore test: a box around (10, 0) with a 3 m opening in
+ * its south wall (cells E -1.25..1.25 missing) */
+static bool explore_world_occ(float n, float e)
+{
+    const int i = (int)floorf(n / 0.5f);
+    const int j = (int)floorf(e / 0.5f);
+    const float cn = ((float)i + 0.5f) * 0.5f;
+    const float ce = ((float)j + 0.5f) * 0.5f;
+    const bool side = ((fabsf(ce + 4.25f) < 0.01f) || (fabsf(ce - 4.25f) < 0.01f)) && (cn > 6.0f) && (cn < 14.0f);
+    const bool north = (fabsf(cn - 13.75f) < 0.01f) && (fabsf(ce) < 4.3f);
+    const bool south = (fabsf(cn - 6.25f) < 0.01f) && (fabsf(ce) < 4.3f) && (fabsf(ce) > 1.5f);
+    return side || north || south;
+}
+
+/* The map says the box is closed: stale returns fill the opening. No planner
+ * has a route, so the vehicle flies on its own to the closest reachable point;
+ * up close the lidar (3 m range here) sees through the opening, the stale cells
+ * clear, and the re-plan goes in to the goal - no GCS decision needed. */
+static void test_avoid_explore_finds_way(void)
+{
+    fc_mission_config_t cfg;
     fc_mission_t m;
     fc_estimator_state_t st;
+    fc_position_setpoint_t sp;
     fc_avoid_t av;
+    float r[72];
+    const float dt = 0.02f;
+    FC_Mission_ConfigDefault(&cfg);
+    cfg.cruise_speed = 3.0f;
+    memset(&st, 0, sizeof(st));
+    st.pos_valid = 1U;
+    st.pos_ned[2] = -5.0f;
+    FC_Planner_Init(0.0f, 0.0f, 1.5f);
+    for (float u = 6.25f; u <= 14.0f; u += 0.5f) {
+        mark_cell(u, -4.25f);
+        mark_cell(u, 4.25f);
+    }
+    for (float u = -4.25f; u <= 4.3f; u += 0.5f) {
+        mark_cell(6.25f, u);                         /* includes the stale cells */
+        mark_cell(13.75f, u);
+    }
+    FC_Avoid_Init(&av, 15.0f);
+    FC_Mission_Init(&m);
+    assert(FC_Mission_Append(&m, FC_MISSION_NAV_WAYPOINT, 0, 0, 0, NAN, 10.0f, 0.0f, 5.0f));
+    assert(FC_Mission_Start(&m, &st));
+    float t = 0.0f;
+    bool reached = false;
+    while (FC_Mission_Active(&m) && (t < 120.0f)) {
+        for (int k = 0; k < 72; k++) {               /* ray-cast the true world */
+            const float b = (float)k * 6.2831853f / 72.0f;
+            r[k] = INFINITY;
+            for (float d = 0.1f; d < 3.0f; d += 0.05f) {
+                if (explore_world_occ(st.pos_ned[0] + d * cosf(b), st.pos_ned[1] + d * sinf(b))) {
+                    r[k] = d;
+                    break;
+                }
+            }
+        }
+        FC_Planner_AddScan(r, 72, 0.0f, 6.2831853f / 72.0f, 3.0f, st.pos_ned[0], st.pos_ned[1], 0.0f);
+        assert(FC_Avoid_Update(&av, &m, &st, dt) != FC_AVOID_BLOCKED);
+        assert(FC_Mission_Update(&cfg, &m, &st, dt, &sp));
+        st.vel_ned[0] = (sp.position_ned[0] - st.pos_ned[0]) / dt;
+        st.vel_ned[1] = (sp.position_ned[1] - st.pos_ned[1]) / dt;
+        st.pos_ned[0] = sp.position_ned[0];
+        st.pos_ned[1] = sp.position_ned[1];
+        assert(!explore_world_occ(st.pos_ned[0], st.pos_ned[1]));
+        if (hypotf(st.pos_ned[0] - 10.0f, st.pos_ned[1]) < 0.5f) {
+            reached = true;
+            break;
+        }
+        t += dt;
+    }
+    assert(reached);
+    assert(av.explores >= 1U);
+    printf("test_avoid_explore_finds_way: explored %u time(s), %u re-plans, goal reached t=%.1f s OK\n",
+           av.explores, av.replans, t);
+}
+
+/* a goal inside a closed box: neither the grid search nor the MPC has a route.
+ * The vehicle first flies on its own to the reachable point closest to the
+ * goal (outside the box wall); only when nothing gets it closer does it hold
+ * and ask the GCS */
+static void test_avoid_mpc_no_route_blocks(void)
+{
+    fc_mission_config_t cfg;
+    fc_mission_t m;
+    fc_estimator_state_t st;
+    fc_position_setpoint_t sp;
+    fc_avoid_t av;
+    const float dt = 0.02f;
+    FC_Mission_ConfigDefault(&cfg);
+    cfg.cruise_speed = 3.0f;
     memset(&st, 0, sizeof(st));
     st.pos_valid = 1U;
     st.pos_ned[2] = -5.0f;
@@ -2103,12 +2231,27 @@ static void test_avoid_mpc_no_route_blocks(void)
     assert(FC_Mission_Append(&m, FC_MISSION_NAV_WAYPOINT, 0, 0, 0, NAN, 10.0f, 0.0f, 5.0f));
     assert(FC_Mission_Start(&m, &st));
     uint32_t s = FC_AVOID_OK;
-    for (int k = 0; (k < 50) && (s != FC_AVOID_BLOCKED); k++) {
-        s = FC_Avoid_Update(&av, &m, &st, 0.02f);
+    float t = 0.0f;
+    while ((s != FC_AVOID_BLOCKED) && (t < 60.0f)) {
+        s = FC_Avoid_Update(&av, &m, &st, dt);
+        if (s == FC_AVOID_BLOCKED) {
+            break;
+        }
+        assert(FC_Mission_Update(&cfg, &m, &st, dt, &sp));
+        st.vel_ned[0] = (sp.position_ned[0] - st.pos_ned[0]) / dt;
+        st.vel_ned[1] = (sp.position_ned[1] - st.pos_ned[1]) / dt;
+        st.pos_ned[0] = sp.position_ned[0];
+        st.pos_ned[1] = sp.position_ned[1];
+        t += dt;
     }
     assert(s == FC_AVOID_BLOCKED);
+    assert(av.explores >= 1U);
     assert(av.mpc_plans == 0U);
-    printf("test_avoid_mpc_no_route_blocks: OK\n");
+    /* it held just outside the south wall (N 6.25), the closest it can get */
+    assert((st.pos_ned[0] > 3.0f) && (st.pos_ned[0] < 5.0f));
+    assert(fabsf(st.pos_ned[1]) < 1.0f);
+    printf("test_avoid_mpc_no_route_blocks: explored %u time(s), held at (%.1f, %.1f) %.1f m from the goal OK\n",
+           av.explores, st.pos_ned[0], st.pos_ned[1], hypotf(st.pos_ned[0] - 10.0f, st.pos_ned[1]));
 }
 
 /* a re-plan that turns the route 90 deg at cruise speed: the jerk-limited
@@ -2285,6 +2428,8 @@ int main(void)
     test_mission_replan_jerk_bounded();
     test_avoid_mpc_through_gap();
     test_avoid_mpc_no_route_blocks();
+    test_avoid_explore_finds_way();
+    test_planner_long_way_round();
     test_mission_yaw();
     printf("ALL TESTS PASSED\n");
     return 0;

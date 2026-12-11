@@ -509,6 +509,7 @@ class AvoidState(ctypes.Structure):
         ('push_ned', ctypes.c_float * 2), ('clearance_m', ctypes.c_float),
         ('narrow', ctypes.c_uint32), ('nominal_inflate_m', ctypes.c_float),
         ('mpc', ctypes.c_uint32), ('mpc_plans', ctypes.c_uint32), ('mpc_clear_m', ctypes.c_float),
+        ('push_v_ned', ctypes.c_float * 2), ('explores', ctypes.c_uint32),
     ]
 
 
@@ -965,6 +966,7 @@ def main():
         VIZ = MarkerViz()
     map_alt = None           # the 2-D obstacle map is valid for one flight level
     last_revision = 0
+    _explores_seen = 0
     qgc_route = None          # re-planned route not yet sent to QGC
     qgc_route_t = 0.0
     last_avoid = AVOID_OK
@@ -1291,7 +1293,9 @@ def main():
                     desc = ' | '.join('%d(%s%s) N=%.1f E=%.1f alt=%.1f r=%g' % (
                         it[0], _MAV_NAME.get(it[0], '?'), '*' if it[8] & 1 else '',
                         it[5], it[6], it[7], it[3]) for it in items_c)
-                    algo = ('MPC clear=%.2f' % avoid.mpc_clear_m) if avoid.mpc else 'HybridA*'
+                    algo = (('MPC clear=%.2f' % avoid.mpc_clear_m) if avoid.mpc else
+                            ('explore #%d' % avoid.explores) if avoid.explores > _explores_seen else 'HybridA*')
+                    _explores_seen = int(avoid.explores)
                     print(f'-> QUY DAO MOI [{algo}] (rev {last_revision}, lenh hien tai #{cur}): {desc}', flush=True)
                     log_event(now, 'replan', 'algo=%s cur=%d | %s' % (algo.replace(' ', '_'), cur, desc))
                     qgc_route = items_c

@@ -49,21 +49,28 @@ typedef struct {
     uint32_t mpc;           /* 1 while following the MPC fallback route */
     uint32_t mpc_plans;     /* number of MPC solutions used */
     float mpc_clear_m;      /* smallest clearance of the last MPC trajectory */
+    float push_v_ned[2];    /* rate of the repulsion offset (m/s), second-order filter */
+    uint32_t explores;      /* routes flown to the closest reachable point (goal unreachable) */
 } fc_avoid_t;
 
 /* Repulsion: obstacles closer than FC_AVOID_REPEL_R_M push the position
  * setpoint away by FC_AVOID_REPEL_K * (1/d - 1/R) / d^2 (Khatib potential
- * field gradient), limited to FC_AVOID_REPEL_MAX_M and low-passed with
- * FC_AVOID_REPEL_TAU_S so the vehicle eases away instead of jerking. */
+ * field gradient), limited to FC_AVOID_REPEL_MAX_M. The push is scaled by the
+ * slope of the distance field, so it fades to zero on the centre line of a
+ * passage instead of flipping side to side, and it goes through a critically
+ * damped second-order filter (FC_AVOID_REPEL_W_RAD_S) whose rate is added to
+ * the velocity setpoint: the offset and its velocity have no steps. */
 #define FC_AVOID_REPEL_R_M     2.5f
 #define FC_AVOID_REPEL_K       1.0f
 #define FC_AVOID_REPEL_MAX_M   1.2f
-#define FC_AVOID_REPEL_TAU_S   0.4f
+#define FC_AVOID_REPEL_W_RAD_S 2.5f
 #define FC_AVOID_NARROW_INFLATE_M 1.0f   /* margin tried when the nominal one finds no route */
 #define FC_AVOID_NARROW_GAIN      1.4f   /* ...or when its route is this much longer (+3 m) */
 #define FC_AVOID_REPLAN_HOLDOFF_S 0.4f   /* minimum time between two re-plans */
 #define FC_AVOID_MPC_PERIOD_S     1.0f   /* the MPC route is re-solved this often */
 #define FC_AVOID_MPC_FINAL_M      2.0f   /* closer than this: straight in, no more re-solves */
+#define FC_AVOID_EXPLORE_GAIN_M   1.0f   /* an explore point must be this much closer to the goal */
+#define FC_AVOID_EXPLORE_HOLD_S   0.5f   /* stop this long on an explore point */
 #define FC_AVOID_TIGHT_IN_M       1.5f   /* clearance (to cell centres) below this: speed capped ... */
 #define FC_AVOID_TIGHT_OUT_M      1.75f  /* ... until it is above this again */
 #define FC_AVOID_TIGHT_LOOK_S     1.5f   /* look-ahead along the velocity (s) */

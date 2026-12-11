@@ -455,6 +455,57 @@ bool FC_Planner_GoalField(float goal_n, float goal_e, float min_clear_m)
     return true;
 }
 
+bool FC_Planner_ClosestReachable(float n0, float e0, float goal_n, float goal_e,
+                                 float min_gain_m, float *out_n, float *out_e)
+{
+    static const int di8[8] = { 1, -1, 0, 0, 1, 1, -1, -1 };
+    static const int dj8[8] = { 0, 0, 1, -1, 1, -1, 1, -1 };
+    int si;
+    int sj;
+    if ((out_n == NULL) || (out_e == NULL) || !cell_of(n0, e0, &si, &sj)) {
+        return false;
+    }
+    /* breadth-first flood over free cells (h2d as the visited mark); the
+     * start cell itself may lie in the margin */
+    memset(h2d, 0xFF, sizeof(h2d));
+    heap_n = 0U;
+    const uint32_t s0 = (uint32_t)(si * N + sj);
+    h2d[s0] = 0U;
+    heap_push(0U, s0);
+    const float d_start = hypotf(n0 - goal_n, e0 - goal_e);
+    float best_d = d_start - min_gain_m;
+    bool found = false;
+    while (heap_n > 0U) {
+        const uint32_t top = heap_pop();
+        const uint32_t idx = top & 0xFFFFU;
+        if ((top >> 16) > h2d[idx]) { continue; }
+        const int ci = (int)(idx / N);
+        const int cj = (int)(idx % N);
+        const float cn = origin_n + ((float)ci + 0.5f) * FC_PLANNER_RES_M;
+        const float ce = origin_e + ((float)cj + 0.5f) * FC_PLANNER_RES_M;
+        const float dg = hypotf(cn - goal_n, ce - goal_e);
+        if ((idx != s0) && (dg < best_d)) {
+            best_d = dg;
+            *out_n = cn;
+            *out_e = ce;
+            found = true;
+        }
+        for (int k = 0; k < 8; k++) {
+            const int ni = ci + di8[k];
+            const int nj = cj + dj8[k];
+            if ((ni < 0) || (ni >= N) || (nj < 0) || (nj >= N) || cell_blocked(ni, nj)) { continue; }
+            if ((k >= 4) && (cell_blocked(ci + di8[k], cj) || cell_blocked(ci, cj + dj8[k]))) { continue; }
+            const uint32_t nidx = (uint32_t)(ni * N + nj);
+            const uint32_t ng = (uint32_t)h2d[idx] + ((k < 4) ? 10U : 14U);
+            if (ng < h2d[nidx]) {
+                h2d[nidx] = (uint16_t)ng;
+                heap_push(ng, nidx);
+            }
+        }
+    }
+    return found;
+}
+
 float FC_Planner_GoalCost(float n, float e)
 {
     int i;
@@ -769,6 +820,110 @@ static int simplify(int np, float tol, float *out_ne, int max_pts)
     return out;
 }
 
+/* dedupe, pull tight (elastic band) and simplify path_n/e[0..np) into out_ne */
+static int finish_route(int np, float n1, float e1, float *out_ne, int max_pts)
+{
+    /* drop repeated points (turns on the spot) */
+    int w = 1;
+    for (int r = 1; r < np; r++) {
+        if ((fabsf(path_n[r] - path_n[w - 1]) > 1e-3f) || (fabsf(path_e[r] - path_e[w - 1]) > 1e-3f)) {
+            path_n[w] = path_n[r];
+            path_e[w] = path_e[r];
+            w++;
+        }
+    }
+    np = w;
+
+    /* pull the rope tight between the obstacles (elastic band) */
+    np = elastic_band(np);
+
+    /* coarser simplification if the waypoint budget is too small */
+    for (float tol = HA_SIMPLIFY; tol < 20.0f; tol *= 2.0f) {
+        const int n = simplify(np, tol, out_ne, max_pts);
+        if (n > 0) {
+            out_ne[2 * (n - 1)] = n1;           /* the last point is exactly the goal */
+            out_ne[2 * (n - 1) + 1] = e1;
+            return n;
+        }
+    }
+    return -1;
+}
+
+/* Longer-way-round fallback: when the Hybrid A* budget runs out on a long
+ * detour, the grid distance-to-goal (h2d, already computed over the whole map
+ * for the heuristic) still says whether a route exists. Walk it downhill from
+ * the start cell to the goal, then finish like a Hybrid A* path. */
+static int grid_route(float n0, float e0, float n1, float e1, float *out_ne, int max_pts)
+{
+    static const int di8[8] = { 1, -1, 0, 0, 1, 1, -1, -1 };
+    static const int dj8[8] = { 0, 0, 1, -1, 1, -1, 1, -1 };
+    int ci;
+    int cj;
+    if (!cell_of(n0, e0, &ci, &cj)) {
+        return -1;
+    }
+    if (h2d[ci * N + cj] == 0xFFFFU) {
+        /* start inside the margin: step to the best reachable cell within
+         * 2 cells that has a raw line of sight */
+        int bi = -1;
+        int bj = -1;
+        uint32_t bh = 0xFFFFU;
+        for (int di = -2; di <= 2; di++) {
+            for (int dj = -2; dj <= 2; dj++) {
+                const int ni = ci + di;
+                const int nj = cj + dj;
+                if ((ni < 0) || (ni >= N) || (nj < 0) || (nj >= N)) { continue; }
+                const uint32_t h = h2d[ni * N + nj];
+                const float cn = origin_n + ((float)ni + 0.5f) * FC_PLANNER_RES_M;
+                const float ce = origin_e + ((float)nj + 0.5f) * FC_PLANNER_RES_M;
+                if ((h < bh) && los_free_raw(n0, e0, cn, ce)) {
+                    bh = h;
+                    bi = ni;
+                    bj = nj;
+                }
+            }
+        }
+        if (bi < 0) {
+            return -1;
+        }
+        ci = bi;
+        cj = bj;
+    }
+    int np = 0;
+    path_n[np] = n0;
+    path_e[np] = e0;
+    np++;
+    while (h2d[ci * N + cj] > 0U) {
+        const uint32_t h = h2d[ci * N + cj];
+        int bi = -1;
+        int bj = -1;
+        uint32_t bh = h;
+        for (int k = 0; k < 8; k++) {
+            const int ni = ci + di8[k];
+            const int nj = cj + dj8[k];
+            if ((ni < 0) || (ni >= N) || (nj < 0) || (nj >= N)) { continue; }
+            const uint32_t hn = h2d[ni * N + nj];
+            if (hn < bh) {
+                bh = hn;
+                bi = ni;
+                bj = nj;
+            }
+        }
+        if ((bi < 0) || (np >= (HA_PATH_MAX - 2))) {
+            return -1;
+        }
+        ci = bi;
+        cj = bj;
+        path_n[np] = origin_n + ((float)ci + 0.5f) * FC_PLANNER_RES_M;
+        path_e[np] = origin_e + ((float)cj + 0.5f) * FC_PLANNER_RES_M;
+        np++;
+    }
+    path_n[np] = n1;
+    path_e[np] = e1;
+    np++;
+    return finish_route(np, n1, e1, out_ne, max_pts);
+}
+
 static int plan_core(float n0, float e0, float yaw0, float n1, float e1, float *out_ne, int max_pts);
 
 int FC_Planner_Plan(float n0, float e0, float yaw0, float n1, float e1, float *out_ne, int max_pts)
@@ -905,7 +1060,9 @@ static int plan_core(float n0, float e0, float yaw0, float n1, float e1, float *
                 ((closed_hdg[ni * N + nj] & (1U << hdg_bin(nx.th))) != 0U)) {
                 continue;
             }
-            if (used >= FC_PLANNER_HA_NODES) { return -1; }   /* search budget exhausted */
+            if (used >= FC_PLANNER_HA_NODES) {              /* search budget exhausted */
+                return grid_route(n0, e0, n1, e1, out_ne, max_pts);
+            }
             nodes[used] = nx;
             heap_push((uint32_t)(100.0f * (nx.g + heuristic(nx.n, nx.e, n1, e1))), used);
             used++;
@@ -919,7 +1076,7 @@ static int plan_core(float n0, float e0, float yaw0, float n1, float e1, float *
         }
     }
     if (goal_node < 0) {
-        return -1;
+        return grid_route(n0, e0, n1, e1, out_ne, max_pts);
     }
 
     /* node chain (goal side first) -> path buffer in start..goal order */
@@ -948,28 +1105,5 @@ static int plan_core(float n0, float e0, float yaw0, float n1, float e1, float *
     path_e[np] = e1;
     np++;
 
-    /* drop repeated points (turns on the spot) */
-    int w = 1;
-    for (int r = 1; r < np; r++) {
-        if ((fabsf(path_n[r] - path_n[w - 1]) > 1e-3f) || (fabsf(path_e[r] - path_e[w - 1]) > 1e-3f)) {
-            path_n[w] = path_n[r];
-            path_e[w] = path_e[r];
-            w++;
-        }
-    }
-    np = w;
-
-    /* pull the rope tight between the obstacles (elastic band) */
-    np = elastic_band(np);
-
-    /* coarser simplification if the waypoint budget is too small */
-    for (float tol = HA_SIMPLIFY; tol < 20.0f; tol *= 2.0f) {
-        const int n = simplify(np, tol, out_ne, max_pts);
-        if (n > 0) {
-            out_ne[2 * (n - 1)] = n1;           /* the last point is exactly the goal */
-            out_ne[2 * (n - 1) + 1] = e1;
-            return n;
-        }
-    }
-    return -1;
+    return finish_route(np, n1, e1, out_ne, max_pts);
 }
