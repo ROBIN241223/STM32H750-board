@@ -20,7 +20,7 @@ Test hooks (not QGC features):
 
 Usage: python3 gcs_emulator.py PLAN [UDP_PORT=14551] [--wall ...] [--decide ...]
 """
-import argparse, json, math, os, struct, subprocess, sys, time
+import argparse, json, math, os, re, struct, subprocess, sys, time
 os.environ.setdefault('MAVLINK20', '1')
 from pymavlink import mavutil
 
@@ -53,8 +53,12 @@ def gz_service(name, reqtype, req):
 
 
 def remove_walls():
-    for k in range(8):
-        gz_service('/remove', 'gz.msgs.Entity', f'name: "test_wall_{k}" type: MODEL')
+    # only the test walls that exist: removing a missing one makes Gazebo log
+    # "Entity named [test_wall_N] ... not found" for every N
+    out = subprocess.run(['gz', 'model', '--list'], env=GZ_ENV, capture_output=True,
+                         text=True, timeout=10).stdout
+    for name in re.findall(r'^\s*-\s*(test_wall_\d+)\s*$', out, re.M):
+        gz_service('/remove', 'gz.msgs.Entity', f'name: "{name}" type: MODEL')
 
 
 def spawn_wall(k, w):
