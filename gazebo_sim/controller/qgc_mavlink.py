@@ -4,6 +4,7 @@ This is a temporary workstation stand-in for the Raspberry Pi serial bridge.
 The flight-control and mission trajectory remain in the project's C firmware.
 """
 
+import json
 import math
 import os
 import struct
@@ -242,17 +243,7 @@ class QgcMavlink:
                     missing = next((i for i, it in enumerate(self.uploaded) if it is None), None)
                     if missing is None:
                         try:
-                            completed_items, seq_map, speed = self._convert_mission(self.uploaded)
-                            self.items = completed_items
-                            self.seq_map = seq_map
-                            self.mission_speed = speed
-                            self.stored_raw = list(self.uploaded)
-                            self.stored_items = completed_items
-                            self.stored_seq = seq_map
-                            self.stored_speed = speed
-                            self.mission_id = self._mission_crc(self.stored_raw)
-                            self.current_seq = 0
-                            self.reached_sent = set()
+                            completed_items, seq_map, speed = self._accept_mission(self.uploaded)
                             result = mav.MAV_MISSION_ACCEPTED
                         except (ValueError, TypeError) as exc:
                             print(f'QGC mission rejected: {exc}', flush=True)
@@ -351,6 +342,22 @@ class QgcMavlink:
                     self._statustext(mav.MAV_SEVERITY_CRITICAL,
                                      reject_reason if reject_reason.startswith('Disarm') else
                                      'Preflight Fail: ' + reject_reason)
+
+    def _accept_mission(self, raw):
+        """Store a complete MISSION_ITEM_INT list as the vehicle mission and
+        hand it to the controller. Caller holds self.lock; raises ValueError."""
+        completed_items, seq_map, speed = self._convert_mission(raw)
+        self.items = completed_items
+        self.seq_map = seq_map
+        self.mission_speed = speed
+        self.stored_raw = list(raw)
+        self.stored_items = completed_items
+        self.stored_seq = seq_map
+        self.stored_speed = speed
+        self.mission_id = self._mission_crc(self.stored_raw)   # QGC re-downloads it
+        self.current_seq = 0
+        self.reached_sent = set()
+        return completed_items, seq_map, speed
 
     @staticmethod
     def _convert_mission(items):
@@ -611,6 +618,39 @@ class QgcMavlink:
                 return 'modes: mission | hold'
             self.last_heartbeat = 0.0
         return 'mode ' + name
+
+    def shell_load_plan(self, path):
+        """MAVLink Console `mission load`: a QGC .plan file, as if QGC uploaded it."""
+        mav = self.mavutil.mavlink
+        try:
+            with open(path) as fh:
+                plan = json.load(fh)
+            raw = []
+            for seq, it in enumerate(plan['mission']['items']):
+                p = [float('nan') if v is None else float(v) for v in it['params']]
+                raw.append(mav.MAVLink_mission_item_int_message(
+                    1, 1, seq, int(it['frame']), int(it['command']), 0, 1, p[0], p[1], p[2], p[3],
+                    int(round(p[4] * 1e7)), int(round(p[5] * 1e7)), p[6], 0))
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            return f'mission load: {exc}'
+        with self.lock:
+            if self.armed:
+                return 'mission load: disarm first (like a QGC upload)'
+            try:
+                items, _, _ = self._accept_mission(raw)
+            except (ValueError, TypeError) as exc:
+                return f'mission load: rejected: {exc}'
+        return f'mission loaded: {len(items)} items from {os.path.basename(path)}; arm + mode mission to fly'
+
+    def shell_goto(self, north, east, alt):
+        """MAVLink Console `goto`: same as QGC "Go here" (fly via avoidance, then Hold)."""
+        with self.lock:
+            if not (self.armed and not self.snapshot.get('landed', True)):
+                return 'goto: vehicle must be flying (takeoff first)'
+            self.reposition = (north, east, None if alt is None else min(max(alt, 1.0), 30.0))
+            self.custom_mode = PX4_CUSTOM_MODE_AUTO_LOITER
+            self.last_heartbeat = 0.0
+        return f'goto N={north:.1f} E={east:.1f} accepted (avoidance on, Hold on arrival)'
 
     def shell_param_set(self, name, value):
         with self.lock:

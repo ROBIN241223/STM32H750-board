@@ -7,8 +7,10 @@ and drive the same arm / takeoff / land / mode paths as the equivalent MAVLink
 commands. Sensor values are simulated (Gazebo).
 """
 import math
+import os
 
 PROMPT = 'h750> '
+MISSIONS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'missions')
 HELP = """Commands (STM32H750 flight controller, SIL):
   help                    this list
   version                 firmware / build info
@@ -17,6 +19,8 @@ HELP = """Commands (STM32H750 flight controller, SIL):
   takeoff [alt]           climb to alt (m, default 2.5) and hold; arm to start
   land | rtl
   mode mission|hold
+  goto N E [alt]          fly to N/E metres from home through obstacle avoidance, then hold
+  mission load NAME       load gazebo_sim/missions/NAME.plan as if QGC uploaded it
   show <topic>            attitude position sensors motors mission obstacles
   param show [NAME]       list parameters
   param set NAME VALUE    change a writable parameter
@@ -84,6 +88,13 @@ class SimShell:
             return self._show(rest[0] if rest else '')
         if cmd == 'param':
             return self._param(rest)
+        if cmd == 'goto' and len(rest) >= 2:
+            return link.shell_goto(float(rest[0]), float(rest[1]),
+                                   float(rest[2]) if len(rest) > 2 else None) + '\n'
+        if cmd == 'mission' and len(rest) == 2 and rest[0] == 'load':
+            name = os.path.basename(rest[1])
+            path = os.path.join(MISSIONS_DIR, name if name.endswith('.plan') else name + '.plan')
+            return link.shell_load_plan(path) + '\n'
         if cmd == 'mission':
             return self._mission()
         if cmd == 'avoid':

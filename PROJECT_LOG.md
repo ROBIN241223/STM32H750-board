@@ -1918,6 +1918,12 @@ phía trên.
 - Khoá "một bộ điều khiển" tính theo `GZ_PARTITION` (chạy thử headless song song với
   Gazebo GUI được). Ctrl-C thoát sạch; tiến trình con lidar thoát êm khi bộ điều khiển tắt.
 - Adapter không còn crash khi nhận `DO_SET_MODE` sai định dạng (trả DENIED).
+- Console thêm `goto N E [alt]` (như "Go here", qua bộ né vật cản; không ghi alt thì giữ
+  độ cao hiện tại) và `mission load NAME` (nạp `gazebo_sim/missions/NAME.plan` như QGC
+  upload; QGC tự tải lại nhờ mission_id). Kiểm chứng headless trên `obstacle_course`:
+  `mission load straight` → `arm` → `mode mission`: vòng qua tòa nhà phía Đông, tới N 28,9,
+  về Home phía Tây, 7 lần lập lại quỹ đạo; `takeoff 5` → `arm` → `goto 24 0` → `land`:
+  tới (24,2; −0,2), hạ cánh, disarm.
 
 ### Đã kiểm chứng (Gazebo SIL; cảm biến, vật cản là mô phỏng)
 
@@ -1958,6 +1964,9 @@ gcc -std=c11 -O2 -shared -fPIC -Wall -Wextra -ICore/Inc Core/Src/fc_*.c -lm \
 bash gazebo_sim/run_qgc_sitl.sh
 #    Mở QGroundControl: tự kết nối UDP 14550. Plan → Upload → Start Mission,
 #    hoặc Takeoff / Go here / Land / RTL; Analyze Tools → MAVLink Console: gõ help.
+#    Né vật cản chỉ bằng console:  mission load straight / arm / mode mission
+#                                   takeoff 5 / arm / (status = HOLD) goto 24 0 / land
+#    Driver NVIDIA vừa cập nhật mà chưa reboot (GUI crash GLXBadFBConfig): thêm GZ_USE_IGPU=1
 
 # 4. Kiểm thử tự động không cần QGC (thay QGC bằng gcs_emulator)
 GZ_QGC=1 GZ_QGC_UDP_PORT=14551 python3 -u gazebo_sim/controller/px4_x500.py 3 180 0.3 0.3 qgc &
