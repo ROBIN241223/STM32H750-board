@@ -1710,6 +1710,8 @@ static void test_planner_detour_and_block(void)
     FC_Planner_Init(0.0f, 0.0f, 1.5f);
     scan_wall(0.0f, 0.0f, 0.0f, r, 72, 15.0f);
     FC_Planner_AddScan(r, 72, 0.0f, 6.2831853f / 72.0f, 15.0f, 0.0f, 0.0f, 0.0f);
+    assert(FC_Planner_OccupiedCount() == 0U);   /* one return is not an obstacle yet */
+    FC_Planner_AddScan(r, 72, 0.0f, 6.2831853f / 72.0f, 15.0f, 0.0f, 0.0f, 0.0f);
     assert(FC_Planner_OccupiedCount() > 5U);
     assert(!FC_Planner_SegmentFree(0.0f, 0.0f, 20.0f, 0.0f, 15.0f));
     assert(FC_Planner_SegmentFree(0.0f, 0.0f, 5.0f, 0.0f, 0.0f));
@@ -1727,6 +1729,45 @@ static void test_planner_detour_and_block(void)
             if (fabsf(ae) > max_e) { max_e = fabsf(ae); }
         }
         assert(max_e > 7.0f);   /* wall end 6 m + 1.5 m clearance */
+    }
+    /* elastic band: the rope is taut (few points) and keeps >= the inflation */
+    n = FC_Planner_Plan(0.0f, 0.0f, 0.0f, 20.0f, 0.0f, pts, FC_PLANNER_MAX_PTS);
+    assert(n >= 2 && n <= 6);
+    {
+        float an = 0.0f, ae = 0.0f, min_d = 99.0f;
+        for (int k = 0; k < n; k++) {
+            for (float u = 0.0f; u <= 1.0f; u += 0.02f) {
+                const float d = FC_Planner_Distance(an + (pts[2 * k] - an) * u, ae + (pts[2 * k + 1] - ae) * u,
+                                                    NULL, NULL);
+                if (d < min_d) { min_d = d; }
+            }
+            an = pts[2 * k]; ae = pts[2 * k + 1];
+        }
+        assert(min_d >= 1.5f);
+    }
+    /* repulsion: ~1 m in front of the wall the setpoint is pushed back (north < 0) */
+    {
+        fc_avoid_t av;
+        FC_Avoid_Init(&av, 15.0f);
+        fc_estimator_state_t es;
+        memset(&es, 0, sizeof(es));
+        es.pos_ned[0] = 9.3f;
+        fc_position_setpoint_t sp;
+        memset(&sp, 0, sizeof(sp));
+        for (int k = 0; k < 100; k++) {
+            sp.position_ned[0] = 9.3f;
+            sp.position_ned[1] = 0.0f;
+            FC_Avoid_Repulse(&av, &es, &sp, 0.01f);
+        }
+        const float push_n = sp.position_ned[0] - 9.3f;
+        assert(push_n < -0.2f && fabsf(sp.position_ned[1]) < fabsf(push_n));
+        assert(av.clearance_m > 0.5f && av.clearance_m < 1.5f);
+        es.pos_ned[0] = 0.0f;          /* far away: the push fades out */
+        for (int k = 0; k < 300; k++) {
+            sp.position_ned[0] = 0.0f;
+            FC_Avoid_Repulse(&av, &es, &sp, 0.01f);
+        }
+        assert(fabsf(sp.position_ned[0]) < 0.01f);
     }
 
     /* goal enclosed by a box -> no path */
@@ -1853,6 +1894,155 @@ static void test_estimator_no_bias_learning_in_air(void)
     printf("test_estimator_no_bias_learning_in_air: droll=%.3f rad OK\n", st.roll_rad - roll0);
 }
 
+/* regression (Gazebo, thin pole at (20, 7)): starting inside the safety
+ * ring, the route must lead away and never graze the pole */
+static float pole_seg_d(float an, float ae, float bn, float be)
+{
+    const float dn = bn - an, de = be - ae, l2 = dn * dn + de * de;
+    float t = (l2 > 0.0f) ? ((20.0f - an) * dn + (7.0f - ae) * de) / l2 : 0.0f;
+    t = fmaxf(0.0f, fminf(1.0f, t));
+    const float x = an + t * dn - 20.0f, y = ae + t * de - 7.0f;
+    return sqrtf(x * x + y * y);
+}
+
+static void test_planner_escape_keeps_clear(void)
+{
+    const float pi = 3.14159265f;
+    float r[72];
+    FC_Planner_Init(0.0f, 0.0f, 1.0f);
+    for (int s = 0; s < 60; s++) {            /* fly past the pole, scanning */
+        const float pn = 12.0f + (float)s * 0.11f, pe = 7.0f + (float)s * 0.02f;
+        for (int k = 0; k < 72; k++) {
+            const float b = -pi + (float)k * (2.0f * pi / 72.0f);
+            const float dn = 20.0f - pn, de = 7.0f - pe;
+            const float t = dn * cosf(b) + de * sinf(b);
+            const float d2 = dn * dn + de * de - t * t;
+            r[k] = ((t > 0.0f) && (d2 < 0.16f)) ? t - sqrtf(0.16f - d2) : INFINITY;
+        }
+        FC_Planner_AddScan(r, 72, -pi, 2.0f * pi / 72.0f, 15.0f, pn, pe, 0.0f);
+    }
+    float worst = 99.0f;
+    for (int y = 0; y < 4; y++) {
+        float pts[2 * FC_PLANNER_MAX_PTS];
+        const int n = FC_Planner_Plan(18.72f, 8.16f, (float)y * 0.5f * pi, 30.0f, 0.0f, pts, FC_PLANNER_MAX_PTS);
+        assert(n >= 1);
+        float an = 18.72f, ae = 8.16f;
+        for (int i = 0; i < n; i++) {
+            worst = fminf(worst, pole_seg_d(an, ae, pts[2 * i], pts[2 * i + 1]));
+            an = pts[2 * i];
+            ae = pts[2 * i + 1];
+        }
+    }
+    assert(worst > 1.3f);   /* the vehicle started 1.42 m from the pole centre */
+    printf("test_planner_escape_keeps_clear: closest %.2f m OK\n", worst);
+}
+
+/* regression (Gazebo, obstacle_course): the lidar map logged when a flight
+ * crashed into the east face of the building (N 13..17, E -4..4). Starting
+ * inside the safety margin of that face, the straight leg to (20, 0) was taken
+ * as clear because the margin of the vehicle joined the margin of the wall,
+ * and the route went through the building corner. */
+static const float crash_map[][2] = {
+    {12.25f, 2.25f}, {12.25f, 3.75f}, {12.25f, 4.25f}, {12.25f, 4.75f}, {12.25f, 5.25f},
+    {12.25f, 5.75f}, {12.25f, 6.25f}, {13.25f, 3.75f}, {13.25f, 4.25f}, {13.75f, 3.75f},
+    {14.25f, 3.75f}, {14.75f, -3.75f}, {14.75f, 3.75f}, {15.25f, 3.75f}, {15.75f, -3.75f},
+    {15.75f, -1.25f}, {15.75f, 3.75f}, {15.75f, 4.25f}, {16.25f, -1.25f}, {16.25f, 3.75f},
+    {16.25f, 4.25f}, {16.75f, 3.75f}, {16.75f, 4.25f}, {17.25f, -3.25f}, {18.25f, -3.75f},
+    {18.25f, -2.75f}, {18.75f, -8.25f}, {19.25f, -3.75f}, {19.25f, -2.25f}, {19.25f, 11.25f},
+    {19.75f, -1.25f}, {19.75f, 6.25f}, {19.75f, 6.75f}, {19.75f, 7.25f}, {19.75f, 10.75f},
+    {19.75f, 11.25f}, {20.25f, 10.25f}, {20.75f, -2.25f}, {21.25f, 0.25f}, {21.75f, 8.25f},
+    {21.75f, 8.75f}, {21.75f, 9.25f}, {21.75f, 9.75f}, {21.75f, 10.25f}, {21.75f, 10.75f},
+    {21.75f, 11.25f}, {22.25f, 5.75f}, {22.25f, 6.25f}, {22.25f, 6.75f}, {22.25f, 8.25f},
+    {22.25f, 8.75f}, {22.25f, 9.25f}, {22.25f, 9.75f}, {22.25f, 10.25f}, {22.25f, 10.75f},
+    {22.25f, 11.25f}, {22.25f, 11.75f}, {23.25f, -2.75f}, {23.75f, -2.25f}, {24.75f, -1.25f},
+    {24.75f, 5.75f}, {25.25f, -0.25f}, {26.25f, 0.75f}, {26.25f, 5.75f}, {26.75f, 1.75f},
+    {27.75f, 2.75f}, {28.25f, 5.25f}, {28.75f, 5.25f}
+};
+
+static float box_dist(float n, float e)
+{
+    const float dn = fmaxf(fmaxf(13.0f - n, n - 17.0f), 0.0f);
+    const float de = fmaxf(fmaxf(-4.0f - e, e - 4.0f), 0.0f);
+    return sqrtf(dn * dn + de * de);
+}
+
+static void test_planner_no_shortcut_through_wall(void)
+{
+    const float r1[1] = { 0.3f };
+    FC_Planner_Init(0.0f, 0.0f, 1.5f);
+    for (unsigned k = 0; k < sizeof(crash_map) / sizeof(crash_map[0]); k++) {
+        for (int twice = 0; twice < 2; twice++) {       /* two returns: occupied */
+            FC_Planner_AddScan(r1, 1, 0.0f, 0.1f, 15.0f, crash_map[k][0] - 0.3f, crash_map[k][1], 0.0f);
+        }
+    }
+    const float starts[3][2] = { { 14.76f, 5.73f }, { 15.2f, 6.3f }, { 13.11f, 5.62f } };
+    float worst = 99.0f;
+    for (int s = 0; s < 3; s++) {
+        float pts[2 * FC_PLANNER_MAX_PTS];
+        assert(!FC_Planner_PathClear(starts[s][0], starts[s][1], 20.0f, 0.0f, 0.0f));
+        const int n = FC_Planner_Plan(starts[s][0], starts[s][1], NAN, 20.0f, 0.0f, pts, FC_PLANNER_MAX_PTS);
+        assert(n >= 2);       /* goal sits in the margin of noise cells: still reachable */
+        float an = starts[s][0], ae = starts[s][1];
+        for (int i = 0; i < n; i++) {
+            for (int q = 0; q <= 50; q++) {
+                const float t = (float)q / 50.0f;
+                worst = fminf(worst, box_dist(an + (pts[2 * i] - an) * t, ae + (pts[2 * i + 1] - ae) * t));
+            }
+            an = pts[2 * i];
+            ae = pts[2 * i + 1];
+        }
+    }
+    assert(worst > 1.2f);
+    printf("test_planner_no_shortcut_through_wall: closest to building %.2f m OK\n", worst);
+}
+
+/* detour corners are rounded (Bezier) at speed instead of stopped at */
+static void test_mission_detour_corner_rounding(void)
+{
+    fc_mission_config_t cfg;
+    fc_mission_t m;
+    fc_estimator_state_t st;
+    fc_position_setpoint_t sp;
+    const float dt = 0.02f;
+    FC_Mission_ConfigDefault(&cfg);
+    cfg.cruise_speed = 3.0f;
+    cfg.acc_xy = 1.5f;
+    memset(&st, 0, sizeof(st));
+    st.pos_valid = 1U;
+    st.pos_ned[2] = -5.0f;
+    FC_Mission_Init(&m);
+    assert(FC_Mission_Append(&m, FC_MISSION_NAV_WAYPOINT, 0, 0, 0, NAN, 0, 0, 5.0f));
+    assert(FC_Mission_Append(&m, FC_MISSION_NAV_WAYPOINT, 0, 0, 0, NAN, 10.0f, 0, 5.0f));
+    assert(FC_Mission_Append(&m, FC_MISSION_NAV_WAYPOINT, 0, 0, 0, NAN, 10.0f, 10.0f, 5.0f));
+    m.items[1].flags = FC_MISSION_ITEM_DETOUR;      /* 90 deg detour corner at (10, 0) */
+    assert(FC_Mission_Start(&m, &st));
+    float t = 0.0f, v_min_corner = 99.0f, closest = 99.0f;
+    bool blended = false;
+    while (FC_Mission_Active(&m) && (FC_Mission_Index(&m) < 2U || m.ref_v > 0.0f)) {
+        assert(FC_Mission_Update(&cfg, &m, &st, dt, &sp));
+        st.pos_ned[0] = sp.position_ned[0];
+        st.pos_ned[1] = sp.position_ned[1];
+        st.pos_ned[2] = sp.position_ned[2];
+        const float dn = 10.0f - st.pos_ned[0];
+        const float de = st.pos_ned[1];
+        if ((dn < 2.0f) && (de < 2.0f) && (FC_Mission_Index(&m) >= 1U)) {   /* around the corner */
+            const float v = sqrtf(sp.velocity_ned[0] * sp.velocity_ned[0] + sp.velocity_ned[1] * sp.velocity_ned[1]);
+            if (v < v_min_corner) { v_min_corner = v; }
+            const float c = sqrtf(dn * dn + de * de);    /* how far the curve passes the corner */
+            if (c < closest) { closest = c; }
+        }
+        if (m.blending) { blended = true; }
+        t += dt;
+        if (FC_Mission_Index(&m) == 2U && st.pos_ned[1] > 5.0f) { break; }
+        assert(t < 60.0f);
+    }
+    assert(blended);
+    assert(v_min_corner > 1.0f);       /* never stops at the corner */
+    assert(closest > 0.3f && closest < 0.7f);   /* rounded, but close to the planned corner */
+    printf("test_mission_detour_corner_rounding: v_corner_min=%.2f m/s corner cut=%.2f m t=%.1f s OK\n",
+           v_min_corner, closest, t);
+}
+
 static void test_mission_yaw(void)
 {
     fc_mission_config_t cfg;
@@ -1924,6 +2114,9 @@ int main(void)
     test_planner_detour_and_block();
     test_avoid_replan_and_decisions();
     test_estimator_no_bias_learning_in_air();
+    test_planner_escape_keeps_clear();
+    test_planner_no_shortcut_through_wall();
+    test_mission_detour_corner_rounding();
     test_mission_yaw();
     printf("ALL TESTS PASSED\n");
     return 0;

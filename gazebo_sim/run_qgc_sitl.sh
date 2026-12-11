@@ -14,4 +14,5 @@ if [ -d /tmp/pymavlink-runtime ]; then
   export PYTHONPATH="/tmp/pymavlink-runtime${PYTHONPATH:+:$PYTHONPATH}"
 fi
 
-exec python3 -u "${PROJECT_DIR}/controller/px4_x500.py" 3 180 0.3 0.3 qgc
+# system Python: gz-transport bindings live in /usr/lib/python3, not in .venv
+exec /usr/bin/python3 -u "${PROJECT_DIR}/controller/px4_x500.py" 3 180 0.3 0.3 qgc

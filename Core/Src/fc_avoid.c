@@ -7,6 +7,7 @@
 
 #include <math.h>
 #include <stddef.h>
+#include <string.h>
 
 void FC_Avoid_Init(fc_avoid_t *avoid, float horizon_m)
 {
@@ -19,6 +20,65 @@ void FC_Avoid_Init(fc_avoid_t *avoid, float horizon_m)
     avoid->status = FC_AVOID_OK;
     avoid->replans = 0U;
     avoid->waiting = 0U;
+    avoid->push_ned[0] = 0.0f;
+    avoid->push_ned[1] = 0.0f;
+    avoid->clearance_m = 25.5f;
+    avoid->narrow = 0U;
+    avoid->nominal_inflate_m = 0.0f;
+}
+
+/* direction of travel for the planner: a hovering multicopter can start in
+ * any direction (NAN), its yaw says nothing about where it can go */
+static float motion_heading(const fc_estimator_state_t *state)
+{
+    const float vn = state->vel_ned[0];
+    const float ve = state->vel_ned[1];
+    return ((vn * vn + ve * ve) > 0.25f) ? atan2f(ve, vn) : NAN;
+}
+
+static float route_len(float pn, float pe, const float *pts, int n)
+{
+    float l = 0.0f;
+    for (int k = 0; k < n; k++) {
+        const float dn = pts[2 * k] - pn;
+        const float de = pts[2 * k + 1] - pe;
+        l += sqrtf(dn * dn + de * de);
+        pn = pts[2 * k];
+        pe = pts[2 * k + 1];
+    }
+    return l;
+}
+
+/* Plan with the nominal safety margin, and once more with the reduced
+ * FC_AVOID_NARROW_INFLATE_M: the narrow route is taken when the nominal one
+ * does not exist or is much longer (a passage just too tight for the nominal
+ * margin would otherwise send the vehicle round a whole block). The reduced
+ * margin stays until the vehicle is back on a real mission leg in open space;
+ * the repulsion keeps centring it in the passage. */
+static int plan_route(fc_avoid_t *avoid, float pn, float pe, float yaw,
+                      float gn, float ge, float *pts)
+{
+    int n = FC_Planner_Plan(pn, pe, yaw, gn, ge, pts, FC_PLANNER_MAX_PTS);
+    if (avoid->narrow != 0U) {
+        return n;
+    }
+    const float nominal = FC_Planner_GetInflation();
+    if (nominal <= FC_AVOID_NARROW_INFLATE_M) {
+        return n;
+    }
+    float alt[2 * FC_PLANNER_MAX_PTS];
+    FC_Planner_SetInflation(FC_AVOID_NARROW_INFLATE_M);
+    const int na = FC_Planner_Plan(pn, pe, yaw, gn, ge, alt, FC_PLANNER_MAX_PTS);
+    const bool take = (na >= 1) &&
+        ((n < 1) || (route_len(pn, pe, pts, n) > (FC_AVOID_NARROW_GAIN * route_len(pn, pe, alt, na) + 3.0f)));
+    if (take) {
+        avoid->narrow = 1U;
+        avoid->nominal_inflate_m = nominal;
+        memcpy(pts, alt, sizeof(float) * 2U * (uint32_t)na);
+        return na;
+    }
+    FC_Planner_SetInflation(nominal);
+    return n;
 }
 
 /* horizontal goal of a point leg; false for legs that are not straight lines */
@@ -91,6 +151,11 @@ uint32_t FC_Avoid_Update(fc_avoid_t *avoid, fc_mission_t *m,
     }
     avoid->timer_s = 0.0f;
     avoid->status = FC_AVOID_OK;
+    if ((avoid->narrow != 0U) && (m->index < m->count) && !is_detour(&m->items[m->index]) &&
+        (avoid->clearance_m > (avoid->nominal_inflate_m + 0.5f))) {
+        FC_Planner_SetInflation(avoid->nominal_inflate_m);   /* out in the open again */
+        avoid->narrow = 0U;
+    }
 
     const float pn = state->pos_ned[0];
     const float pe = state->pos_ned[1];
@@ -119,7 +184,7 @@ uint32_t FC_Avoid_Update(fc_avoid_t *avoid, fc_mission_t *m,
         return avoid->status;
     }
     float pts[2 * FC_PLANNER_MAX_PTS];
-    const int n = FC_Planner_Plan(pn, pe, state->yaw_rad, gn, ge, pts, FC_PLANNER_MAX_PTS);
+    const int n = plan_route(avoid, pn, pe, motion_heading(state), gn, ge, pts);
     if (n < 1) {
         FC_Mission_Pause(m, true);
         avoid->waiting = 1U;
@@ -131,6 +196,9 @@ uint32_t FC_Avoid_Update(fc_avoid_t *avoid, fc_mission_t *m,
     m->revision++;
     FC_Mission_RestartLeg(m);
     avoid->replans++;
+    /* hold the new route for a while: re-planning on every new lidar return
+     * makes the route flicker; close-range safety is the repulsion's job */
+    avoid->timer_s = -FC_AVOID_REPLAN_HOLDOFF_S;
     avoid->status = FC_AVOID_REPLANNED;
     return avoid->status;
 }
@@ -168,7 +236,7 @@ bool FC_Avoid_Decision(fc_avoid_t *avoid, fc_mission_t *m,
         const float bn = m->leg_start_x;
         const float be = m->leg_start_y;
         remove_detours_at(m, m->index);
-        n = FC_Planner_Plan(pn, pe, state->yaw_rad, bn, be, pts, FC_PLANNER_MAX_PTS);
+        n = plan_route(avoid, pn, pe, motion_heading(state), bn, be, pts);
         const uint32_t ins = (n > 0) ? insert_detours(m, m->index, pts, n, m->ref_alt, 1) : 0U;
         fc_mission_item_t back = { FC_MISSION_NAV_WAYPOINT, 0.0f, 0.0f, 0.0f, NAN,
                                    bn, be, m->ref_alt,
@@ -181,7 +249,7 @@ bool FC_Avoid_Decision(fc_avoid_t *avoid, fc_mission_t *m,
 
     case FC_AVOID_CHOICE_HOME: {
         FC_Mission_Truncate(m, m->index);
-        n = FC_Planner_Plan(pn, pe, state->yaw_rad, 0.0f, 0.0f, pts, FC_PLANNER_MAX_PTS);
+        n = plan_route(avoid, pn, pe, motion_heading(state), 0.0f, 0.0f, pts);
         if (n > 0) {
             (void)insert_detours(m, m->count, pts, n, m->ref_alt, 1);
         }
@@ -205,4 +273,30 @@ bool FC_Avoid_Decision(fc_avoid_t *avoid, fc_mission_t *m,
     FC_Mission_Pause(m, false);
     FC_Mission_RestartLeg(m);
     return true;
+}
+
+void FC_Avoid_Repulse(fc_avoid_t *avoid, const fc_estimator_state_t *state,
+                      fc_position_setpoint_t *sp, float dt)
+{
+    if ((avoid == NULL) || (state == NULL) || (sp == NULL) || !(dt > 0.0f)) {
+        return;
+    }
+    float gn;
+    float ge;
+    const float d = FC_Planner_Distance(state->pos_ned[0], state->pos_ned[1], &gn, &ge);
+    avoid->clearance_m = d;
+    float tn = 0.0f;
+    float te = 0.0f;
+    if (d < FC_AVOID_REPEL_R_M) {
+        const float dd = (d > 0.3f) ? d : 0.3f;
+        float mag = FC_AVOID_REPEL_K * (1.0f / dd - 1.0f / FC_AVOID_REPEL_R_M) / (dd * dd);
+        if (mag > FC_AVOID_REPEL_MAX_M) { mag = FC_AVOID_REPEL_MAX_M; }
+        tn = mag * gn;
+        te = mag * ge;
+    }
+    const float a = dt / (FC_AVOID_REPEL_TAU_S + dt);
+    avoid->push_ned[0] += a * (tn - avoid->push_ned[0]);
+    avoid->push_ned[1] += a * (te - avoid->push_ned[1]);
+    sp->position_ned[0] += avoid->push_ned[0];
+    sp->position_ned[1] += avoid->push_ned[1];
 }

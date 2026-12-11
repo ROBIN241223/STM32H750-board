@@ -130,6 +130,8 @@ static void reset_leg(fc_mission_t *mission)
     mission->loiter_dir = 1.0f;
     mission->loiter_phase = 0.0f;
     mission->loiter_t = 0.0f;
+    mission->blending = 0U;
+    mission->blend_t = 0.0f;
 }
 
 bool FC_Mission_Start(fc_mission_t *mission, const fc_estimator_state_t *state)
@@ -178,7 +180,11 @@ uint32_t FC_Mission_Count(const fc_mission_t *mission)
 void FC_Mission_RestartLeg(fc_mission_t *mission)
 {
     if (mission != NULL) {
+        /* a re-planned route continues the flight: keep the reference speed,
+         * move_ref brakes or accelerates from it along the new leg */
+        const float v_keep = mission->ref_v;
         reset_leg(mission);
+        mission->ref_v = v_keep;
         if (mission->index < mission->count) {
             mission->active = 1U;
         }
@@ -203,14 +209,115 @@ static void advance(fc_mission_t *mission)
     }
 }
 
+/* Detour corners (points inserted by the avoidance planner) are rounded,
+ * not stopped at: FC_MISSION_BLEND_M before the corner the reference leaves
+ * the straight leg and follows a quadratic Bezier curve
+ *   B(t) = (1-t)^2 P0 + 2(1-t)t C + t^2 P2,  P0 / P2 = C -/+ b along the legs,
+ * at v = min(cruise, sqrt(acc_xy * R)), R = b / tan(turn / 2) the radius of
+ * the matching circular fillet, and carries that speed into the next leg.
+ * Sharp turns (> 150 deg) and every other item still stop on the point. */
+#define FC_MISSION_BLEND_M        1.5f
+#define FC_MISSION_BLEND_MAX_TURN 2.6f   /* rad, ~150 deg */
+
+typedef struct {
+    float p0[2];
+    float p2[2];
+    float v;
+} corner_t;
+
+static bool corner_geom(const fc_mission_config_t *config, const fc_mission_t *mission, corner_t *cg)
+{
+    const fc_mission_item_t *it = &mission->items[mission->index];
+    if ((it->cmd != FC_MISSION_NAV_WAYPOINT) || ((it->flags & FC_MISSION_ITEM_DETOUR) == 0U) ||
+        ((it->flags & FC_MISSION_ITEM_PAUSE_AFTER) != 0U) || (it->p1 > 0.0f) ||
+        ((mission->index + 1U) >= mission->count)) {
+        return false;
+    }
+    const fc_mission_item_t *nx = &mission->items[mission->index + 1U];
+    float nxx;
+    float nxy;
+    if (nx->cmd == FC_MISSION_NAV_RETURN_TO_LAUNCH) {
+        nxx = 0.0f;
+        nxy = 0.0f;
+    } else if ((nx->cmd == FC_MISSION_NAV_WAYPOINT) || (nx->cmd == FC_MISSION_NAV_LAND)) {
+        nxx = nx->x;
+        nxy = nx->y;
+    } else {
+        return false;
+    }
+    const float ax = it->x - mission->ref_x;
+    const float ay = it->y - mission->ref_y;
+    const float bx = nxx - it->x;
+    const float by = nxy - it->y;
+    const float la = sqrtf(ax * ax + ay * ay);
+    const float lb = sqrtf(bx * bx + by * by);
+    if ((la < 1e-3f) || (lb < 1e-3f)) {
+        return false;
+    }
+    float c = (ax * bx + ay * by) / (la * lb);
+    c = fmaxf(-1.0f, fminf(1.0f, c));
+    const float turn = acosf(c);
+    if (turn > FC_MISSION_BLEND_MAX_TURN) {
+        return false;
+    }
+    float b = fminf(FC_MISSION_BLEND_M, 0.45f * lb);
+    if (la < b) { b = la; }                     /* already inside: start the curve here */
+    cg->p0[0] = it->x - ax / la * b;
+    cg->p0[1] = it->y - ay / la * b;
+    cg->p2[0] = it->x + bx / lb * b;
+    cg->p2[1] = it->y + by / lb * b;
+    cg->v = config->cruise_speed;
+    if (turn > 1e-3f) {
+        const float r = b / tanf(0.5f * turn);
+        cg->v = fminf(cg->v, sqrtf(config->acc_xy * r));
+    }
+    if (cg->v < 0.3f) { cg->v = 0.3f; }
+    return true;
+}
+
+/* One step of the reference along the corner curve. Returns true when the
+ * exit point (on the next leg) is reached. */
+static bool blend_step(const fc_mission_config_t *config, fc_mission_t *mission,
+                       float px, float py, float dt, float *vff_x, float *vff_y)
+{
+    const fc_mission_item_t *it = &mission->items[mission->index];
+    const float cx = it->x;
+    const float cy = it->y;
+    const float lead = sqrtf((mission->ref_x - px) * (mission->ref_x - px) +
+                             (mission->ref_y - py) * (mission->ref_y - py));
+    if (lead > FC_MISSION_LEASH_M) {          /* wait for the vehicle */
+        mission->ref_v = fmaxf(0.0f, mission->ref_v - 2.0f * config->acc_xy * dt);
+    }
+    float t = mission->blend_t;
+    float dx = 2.0f * (1.0f - t) * (cx - mission->blend_p0[0]) + 2.0f * t * (mission->blend_p2[0] - cx);
+    float dy = 2.0f * (1.0f - t) * (cy - mission->blend_p0[1]) + 2.0f * t * (mission->blend_p2[1] - cy);
+    float dl = sqrtf(dx * dx + dy * dy);
+    if (dl > 1e-4f) {
+        t += mission->ref_v * dt / dl;
+    } else {
+        t = 1.0f;
+    }
+    if (t > 1.0f) { t = 1.0f; }
+    mission->blend_t = t;
+    const float u = 1.0f - t;
+    mission->ref_x = u * u * mission->blend_p0[0] + 2.0f * u * t * cx + t * t * mission->blend_p2[0];
+    mission->ref_y = u * u * mission->blend_p0[1] + 2.0f * u * t * cy + t * t * mission->blend_p2[1];
+    dx = 2.0f * u * (cx - mission->blend_p0[0]) + 2.0f * t * (mission->blend_p2[0] - cx);
+    dy = 2.0f * u * (cy - mission->blend_p0[1]) + 2.0f * t * (mission->blend_p2[1] - cy);
+    dl = sqrtf(dx * dx + dy * dy);
+    *vff_x = (dl > 1e-4f) ? dx / dl * mission->ref_v : 0.0f;
+    *vff_y = (dl > 1e-4f) ? dy / dl * mission->ref_v : 0.0f;
+    return t >= 1.0f;
+}
+
 /* Move the horizontal reference point (PX4 trajectory "carrot") along the
  * straight line toward (gx, gy): accelerate at acc_xy up to cruise_speed and
- * brake on sqrt(2*a*d) so it stops exactly on the goal.  The reference never
- * runs more than FC_MISSION_LEASH_M ahead of the vehicle.  Returns the
- * remaining distance of the reference to the goal and the velocity
- * feed-forward of the reference. */
+ * brake on sqrt(v_end^2 + 2*a*d) so it arrives on the goal at v_end (0 = stop
+ * exactly there).  The reference never runs more than FC_MISSION_LEASH_M ahead
+ * of the vehicle.  Returns the remaining distance of the reference to the goal
+ * and the velocity feed-forward of the reference. */
 static float move_ref(const fc_mission_config_t *config, fc_mission_t *mission,
-                      float gx, float gy, float px, float py, float dt,
+                      float gx, float gy, float px, float py, float dt, float v_end,
                       float *vff_x, float *vff_y)
 {
     const float dx = gx - mission->ref_x;
@@ -223,12 +330,12 @@ static float move_ref(const fc_mission_config_t *config, fc_mission_t *mission,
     if (d < 1e-3f) {
         mission->ref_x = gx;
         mission->ref_y = gy;
-        mission->ref_v = 0.0f;
+        mission->ref_v = fminf(mission->ref_v, v_end);
         return 0.0f;
     }
 
     float v_cap = (config->cruise_speed > 0.1f) ? config->cruise_speed : 0.1f;
-    const float v_brake = sqrtf(2.0f * acc * d);
+    const float v_brake = sqrtf(v_end * v_end + 2.0f * acc * d);
     if (v_brake < v_cap) { v_cap = v_brake; }
     const float lead = sqrtf((mission->ref_x - px) * (mission->ref_x - px) +
                              (mission->ref_y - py) * (mission->ref_y - py));
@@ -247,7 +354,9 @@ static float move_ref(const fc_mission_config_t *config, fc_mission_t *mission,
     if ((d - step) < 1e-3f) {
         mission->ref_x = gx;
         mission->ref_y = gy;
-        mission->ref_v = 0.0f;
+        mission->ref_v = fminf(mission->ref_v, v_end);
+        *vff_x = ux * mission->ref_v;          /* still moving when v_end > 0 */
+        *vff_y = uy * mission->ref_v;
         return 0.0f;
     }
     *vff_x = ux * mission->ref_v;
@@ -328,6 +437,8 @@ bool FC_Mission_Update(const fc_mission_config_t *config, fc_mission_t *mission,
     }
 
     bool loiter_done = false;
+    bool corner_leg = false;     /* current item is a rounded detour corner */
+    bool corner_done = false;
     float vx = 0.0f;
     float vy = 0.0f;
     float ax = 0.0f;
@@ -358,7 +469,7 @@ bool FC_Mission_Update(const fc_mission_config_t *config, fc_mission_t *mission,
         if (mission->loiter_stage == FC_MISSION_LOITER_APPROACH) {
             const float ex = cx + radius * cosf(mission->phi0);
             const float ey = cy + radius * sinf(mission->phi0);
-            const float rem = move_ref(config, mission, ex, ey, px, py, dt, &vx, &vy);
+            const float rem = move_ref(config, mission, ex, ey, px, py, dt, 0.0f, &vx, &vy);
             sp->position_ned[0] = mission->ref_x;
             sp->position_ned[1] = mission->ref_y;
             const float dxy = sqrtf((ex - px) * (ex - px) + (ey - py) * (ey - py));
@@ -452,7 +563,27 @@ bool FC_Mission_Update(const fc_mission_config_t *config, fc_mission_t *mission,
     } else {
         mission->tgt_x = tgt_x;
         mission->tgt_y = tgt_y;
-        const float rem = move_ref(config, mission, tgt_x, tgt_y, px, py, dt, &vx, &vy);
+        float rem;
+        corner_t cg;
+        if (mission->blending != 0U) {
+            corner_done = blend_step(config, mission, px, py, dt, &vx, &vy);
+            corner_leg = true;
+            rem = 0.0f;
+        } else if (corner_geom(config, mission, &cg)) {
+            corner_leg = true;
+            rem = move_ref(config, mission, cg.p0[0], cg.p0[1], px, py, dt, cg.v, &vx, &vy);
+            if (rem < 1e-3f) {
+                mission->blending = 1U;     /* on the entry point: start rounding */
+                mission->blend_t = 0.0f;
+                mission->blend_p0[0] = mission->ref_x;
+                mission->blend_p0[1] = mission->ref_y;
+                mission->blend_p2[0] = cg.p2[0];
+                mission->blend_p2[1] = cg.p2[1];
+                mission->ref_v = fmaxf(mission->ref_v, fminf(cg.v, 0.3f));
+            }
+        } else {
+            rem = move_ref(config, mission, tgt_x, tgt_y, px, py, dt, 0.0f, &vx, &vy);
+        }
         sp->position_ned[0] = mission->ref_x;
         sp->position_ned[1] = mission->ref_y;
         const float dxy_goal = sqrtf((tgt_x - px) * (tgt_x - px) + (tgt_y - py) * (tgt_y - py));
@@ -530,13 +661,23 @@ bool FC_Mission_Update(const fc_mission_config_t *config, fc_mission_t *mission,
         /* always settle briefly before moving on */
         if (hold_target < 0.1f) { hold_target = 0.1f; }
 
-        if (xy_ok && z_ok) {
-            mission->hold_t += dt;
+        if (corner_leg) {
+            /* rounded detour corner: next leg once the curve is flown,
+             * keeping the reference position (on the next leg) and speed */
+            if (corner_done) {
+                const float v_keep = mission->ref_v;
+                advance(mission);
+                mission->ref_v = v_keep;
+            }
         } else {
-            mission->hold_t = 0.0f;
-        }
-        if (mission->hold_t >= hold_target) {
-            advance(mission);
+            if (xy_ok && z_ok) {
+                mission->hold_t += dt;
+            } else {
+                mission->hold_t = 0.0f;
+            }
+            if (mission->hold_t >= hold_target) {
+                advance(mission);
+            }
         }
     }
 

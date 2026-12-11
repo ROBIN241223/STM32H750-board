@@ -2,10 +2,13 @@
  * @file    fc_avoid.h
  * @brief   Mission re-planning around obstacles + GCS decision when stuck.
  *
- * Runs next to the navigator (fc_mission). While a leg toward a mission point
- * is flown it checks, against the onboard map (fc_planner), whether the
- * straight path ahead is still clear within the sensor horizon.
- *   - blocked and A* finds a way -> detour waypoints are inserted in the
+ * Runs next to the navigator (fc_mission), in two layers:
+ *   global - while a leg toward a mission point is flown it checks, against
+ *            the onboard map (fc_planner), whether the straight path ahead is
+ *            still clear within the sensor horizon;
+ *   local  - FC_Avoid_Repulse pushes the position setpoint away from nearby
+ *            obstacles (potential field, like two equal magnetic poles).
+ *   - blocked and Hybrid A* + elastic band find a way -> detour waypoints are inserted in the
  *     mission (flag FC_MISSION_ITEM_DETOUR), mission->revision changes and the
  *     GCS is told to download the new route;
  *   - blocked and no way exists -> the mission is paused (Hold) and a GCS
@@ -20,6 +23,7 @@
 #include <stdint.h>
 #include "fc_estimator.h"
 #include "fc_mission.h"
+#include "fc_position.h"
 
 #define FC_AVOID_OK          0U
 #define FC_AVOID_REPLANNED   1U   /* mission items changed (revision bumped) */
@@ -38,7 +42,23 @@ typedef struct {
     uint32_t status;        /* FC_AVOID_* of the last update */
     uint32_t replans;       /* number of successful re-plans */
     uint32_t waiting;       /* 1 while a GCS decision is pending */
+    float push_ned[2];      /* filtered repulsion offset applied to the setpoint (m) */
+    float clearance_m;      /* distance to the nearest mapped obstacle */
+    uint32_t narrow;        /* 1 while flying a route planned with the reduced margin */
+    float nominal_inflate_m;/* planner margin to restore after the narrow passage */
 } fc_avoid_t;
+
+/* Repulsion: obstacles closer than FC_AVOID_REPEL_R_M push the position
+ * setpoint away by FC_AVOID_REPEL_K * (1/d - 1/R) / d^2 (Khatib potential
+ * field gradient), limited to FC_AVOID_REPEL_MAX_M and low-passed with
+ * FC_AVOID_REPEL_TAU_S so the vehicle eases away instead of jerking. */
+#define FC_AVOID_REPEL_R_M     2.5f
+#define FC_AVOID_REPEL_K       1.0f
+#define FC_AVOID_REPEL_MAX_M   1.2f
+#define FC_AVOID_REPEL_TAU_S   0.4f
+#define FC_AVOID_NARROW_INFLATE_M 1.0f   /* margin tried when the nominal one finds no route */
+#define FC_AVOID_NARROW_GAIN      1.4f   /* ...or when its route is this much longer (+3 m) */
+#define FC_AVOID_REPLAN_HOLDOFF_S 0.4f   /* minimum time between two re-plans */
 
 #ifdef __cplusplus
 extern "C" {
@@ -47,6 +67,10 @@ extern "C" {
 void FC_Avoid_Init(fc_avoid_t *avoid, float horizon_m);
 uint32_t FC_Avoid_Update(fc_avoid_t *avoid, fc_mission_t *mission,
                          const fc_estimator_state_t *state, float dt);
+/* Apply the repulsion to a position setpoint (in flight, after the navigator). */
+void FC_Avoid_Repulse(fc_avoid_t *avoid, const fc_estimator_state_t *state,
+                      fc_position_setpoint_t *sp, float dt);
+
 /* returns false if the choice is unknown or nothing is pending */
 bool FC_Avoid_Decision(fc_avoid_t *avoid, fc_mission_t *mission,
                        const fc_estimator_state_t *state, uint32_t choice);

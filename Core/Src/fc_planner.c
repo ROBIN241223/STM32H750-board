@@ -11,11 +11,13 @@
 #define CELLS (N * N)
 #define OCC_HIT 3U       /* evidence added by a return in the cell */
 #define OCC_MAX 12U
-#define OCC_THR 3U       /* >= -> occupied */
+#define OCC_THR 5U       /* >= -> occupied: two returns, a lone noisy return is not an obstacle */
 #define INFL_MAX_R 8     /* max inflation radius in cells */
 
 static uint8_t occ[CELLS];          /* evidence per cell */
 static uint8_t infl[CELLS];         /* number of occupied cells within the inflation disc */
+static uint8_t dist_dm[CELLS];     /* distance to the nearest occupied cell, 0.1 m (chamfer) */
+static bool dist_dirty = true;
 static uint16_t h2d[CELLS];         /* grid distance to the goal (10 per cell), Dijkstra */
 static uint16_t closed_hdg[CELLS];  /* Hybrid A*: one closed bit per heading bin */
 static uint32_t heap[CELLS];        /* (key << 16) | index, min-heap (shared by both searches) */
@@ -62,9 +64,11 @@ static void set_evidence(int i, int j, int delta)
     if (is && !was) {
         inflate(i, j, +1);
         occupied_cells++;
+        dist_dirty = true;
     } else if (!is && was) {
         inflate(i, j, -1);
         occupied_cells--;
+        dist_dirty = true;
     }
 }
 
@@ -73,6 +77,7 @@ void FC_Planner_Init(float center_n, float center_e, float inflate_m)
     memset(occ, 0, sizeof(occ));
     memset(infl, 0, sizeof(infl));
     occupied_cells = 0U;
+    dist_dirty = true;
     origin_n = center_n - 0.5f * (float)N * FC_PLANNER_RES_M;
     origin_e = center_e - 0.5f * (float)N * FC_PLANNER_RES_M;
     infl_r = (int)ceilf(inflate_m / FC_PLANNER_RES_M);
@@ -80,9 +85,48 @@ void FC_Planner_Init(float center_n, float center_e, float inflate_m)
     if (infl_r > INFL_MAX_R) { infl_r = INFL_MAX_R; }
 }
 
+float FC_Planner_GetInflation(void)
+{
+    return (float)infl_r * FC_PLANNER_RES_M;
+}
+
+void FC_Planner_SetInflation(float inflate_m)
+{
+    int r = (int)ceilf(inflate_m / FC_PLANNER_RES_M);
+    if (r < 1) { r = 1; }
+    if (r > INFL_MAX_R) { r = INFL_MAX_R; }
+    if (r == infl_r) {
+        return;
+    }
+    infl_r = r;
+    memset(infl, 0, sizeof(infl));
+    for (int i = 0; i < N; i++) {
+        for (int j = 0; j < N; j++) {
+            if (occ[i * N + j] >= OCC_THR) {
+                inflate(i, j, +1);
+            }
+        }
+    }
+}
+
 uint32_t FC_Planner_OccupiedCount(void)
 {
     return occupied_cells;
+}
+
+uint32_t FC_Planner_GetOccupied(float *out_ne, uint32_t max_cells)
+{
+    uint32_t k = 0U;
+    for (int i = 0; (i < N) && (k < max_cells); i++) {
+        for (int j = 0; (j < N) && (k < max_cells); j++) {
+            if (occ[i * N + j] >= OCC_THR) {
+                out_ne[2U * k] = origin_n + ((float)i + 0.5f) * FC_PLANNER_RES_M;
+                out_ne[2U * k + 1U] = origin_e + ((float)j + 0.5f) * FC_PLANNER_RES_M;
+                k++;
+            }
+        }
+    }
+    return k;
 }
 
 void FC_Planner_AddScan(const float *ranges, uint32_t count, float angle0_rad,
@@ -165,6 +209,9 @@ bool FC_Planner_SegmentFree(float n0, float e0, float n1, float e1, float max_le
 
 /* Like SegmentFree, but a start lying inside the inflation band may leave it:
  * blocked samples are ignored until the first free one. */
+static void update_dist(void);
+static float dist_at(float n, float e);
+
 bool FC_Planner_PathClear(float n0, float e0, float n1, float e1, float max_len_m)
 {
     const float dn = n1 - n0;
@@ -175,20 +222,124 @@ bool FC_Planner_PathClear(float n0, float e0, float n1, float e1, float max_len_
     }
     const float lim = ((max_len_m > 0.0f) && (max_len_m < len)) ? max_len_m : len;
     bool left_band = !FC_Planner_Blocked(n0, e0);
+    float d_start = 0.0f;
+    if (!left_band) {
+        update_dist();
+        d_start = dist_at(n0, e0);
+    }
     for (float d = 0.0f; d <= lim; d += 0.25f * FC_PLANNER_RES_M) {
-        const bool b = FC_Planner_Blocked(n0 + dn * d / len, e0 + de * d / len);
+        const float pn = n0 + dn * d / len;
+        const float pe = e0 + de * d / len;
+        const bool b = FC_Planner_Blocked(pn, pe);
         if (!b) {
             left_band = true;
         } else if (left_band) {
+            return false;
+        } else if (dist_at(pn, pe) < (d_start - 0.15f)) {
+            /* starting inside the safety margin, the leg may lead out of it
+             * but not closer to the obstacle -- the start band can join the
+             * band of the wall ahead, and the leg must not cross that wall */
             return false;
         }
     }
     return left_band || (lim < len);
 }
 
+/* ---- distance field (the "magnet" field) ---------------------------------
+ * Two-pass chamfer transform from the occupied cells (not the inflated ones):
+ * 0.5 m orthogonal = 5 dm, diagonal = 7 dm, capped at 25.5 m. Rebuilt lazily
+ * when the occupancy changed. */
+#define DIST_CAP_DM 255U
+
+static void update_dist(void)
+{
+    if (!dist_dirty) { return; }
+    dist_dirty = false;
+    for (int k = 0; k < CELLS; k++) {
+        dist_dm[k] = (occ[k] >= OCC_THR) ? 0U : (uint8_t)DIST_CAP_DM;
+    }
+    for (int i = 0; i < N; i++) {                   /* forward pass */
+        for (int j = 0; j < N; j++) {
+            uint32_t d = dist_dm[i * N + j];
+            if (i > 0) {
+                if (dist_dm[(i - 1) * N + j] + 5U < d) { d = dist_dm[(i - 1) * N + j] + 5U; }
+                if ((j > 0) && (dist_dm[(i - 1) * N + j - 1] + 7U < d)) { d = dist_dm[(i - 1) * N + j - 1] + 7U; }
+                if ((j < N - 1) && (dist_dm[(i - 1) * N + j + 1] + 7U < d)) { d = dist_dm[(i - 1) * N + j + 1] + 7U; }
+            }
+            if ((j > 0) && (dist_dm[i * N + j - 1] + 5U < d)) { d = dist_dm[i * N + j - 1] + 5U; }
+            dist_dm[i * N + j] = (uint8_t)((d > DIST_CAP_DM) ? DIST_CAP_DM : d);
+        }
+    }
+    for (int i = N - 1; i >= 0; i--) {              /* backward pass */
+        for (int j = N - 1; j >= 0; j--) {
+            uint32_t d = dist_dm[i * N + j];
+            if (i < N - 1) {
+                if (dist_dm[(i + 1) * N + j] + 5U < d) { d = dist_dm[(i + 1) * N + j] + 5U; }
+                if ((j < N - 1) && (dist_dm[(i + 1) * N + j + 1] + 7U < d)) { d = dist_dm[(i + 1) * N + j + 1] + 7U; }
+                if ((j > 0) && (dist_dm[(i + 1) * N + j - 1] + 7U < d)) { d = dist_dm[(i + 1) * N + j - 1] + 7U; }
+            }
+            if ((j < N - 1) && (dist_dm[i * N + j + 1] + 5U < d)) { d = dist_dm[i * N + j + 1] + 5U; }
+            dist_dm[i * N + j] = (uint8_t)d;
+        }
+    }
+}
+
+/* bilinear interpolation between cell centres, in metres */
+static float dist_at(float n, float e)
+{
+    const float x = (n - origin_n) / FC_PLANNER_RES_M - 0.5f;
+    const float y = (e - origin_e) / FC_PLANNER_RES_M - 0.5f;
+    int i0 = (int)floorf(x);
+    int j0 = (int)floorf(y);
+    const float fx = x - (float)i0;
+    const float fy = y - (float)j0;
+    if ((i0 < 0) || (j0 < 0) || (i0 >= (N - 1)) || (j0 >= (N - 1))) {
+        return 0.1f * (float)DIST_CAP_DM;            /* outside the map: unknown = free */
+    }
+    const float d00 = dist_dm[i0 * N + j0];
+    const float d10 = dist_dm[(i0 + 1) * N + j0];
+    const float d01 = dist_dm[i0 * N + j0 + 1];
+    const float d11 = dist_dm[(i0 + 1) * N + j0 + 1];
+    return 0.1f * ((d00 * (1.0f - fx) + d10 * fx) * (1.0f - fy) + (d01 * (1.0f - fx) + d11 * fx) * fy);
+}
+
+float FC_Planner_Distance(float n, float e, float *grad_n, float *grad_e)
+{
+    update_dist();
+    const float h = 0.5f * FC_PLANNER_RES_M;
+    const float d = dist_at(n, e);
+    if ((grad_n != NULL) && (grad_e != NULL)) {
+        float gn = dist_at(n + h, e) - dist_at(n - h, e);
+        float ge = dist_at(n, e + h) - dist_at(n, e - h);
+        const float g = sqrtf(gn * gn + ge * ge);
+        if (g > 1e-4f) { gn /= g; ge /= g; } else { gn = 0.0f; ge = 0.0f; }
+        *grad_n = gn;                                  /* unit vector away from the obstacle */
+        *grad_e = ge;
+    }
+    return d;
+}
+
 static bool los_free(float n0, float e0, float n1, float e1)
 {
     return FC_Planner_PathClear(n0, e0, n1, e1, 0.0f);
+}
+
+/* line of sight against the obstacles themselves (margin ignored) */
+static bool los_free_raw(float n0, float e0, float n1, float e1)
+{
+    const float dn = n1 - n0;
+    const float de = e1 - e0;
+    const float len = sqrtf(dn * dn + de * de);
+    const int steps = (int)(len / (0.5f * FC_PLANNER_RES_M)) + 1;
+    for (int k = 0; k <= steps; k++) {
+        const float t = (float)k / (float)steps;
+        int i;
+        int j;
+        if (cell_of(n0 + dn * t, e0 + de * t, &i, &j) && (occ[i * N + j] >= OCC_THR)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 /* ---- binary min-heap of (key << 16) | index ------------------------------ */
@@ -296,6 +447,8 @@ static float path_e[HA_PATH_MAX];
 static float start_n;
 static float start_e;
 static float start_escape_m;
+static float start_clear_m;      /* distance field at the start (m) */
+#define ESCAPE_SLACK_M 0.15f     /* how much closer an escaping route may get */
 
 static float wrap_pi(float a)
 {
@@ -322,10 +475,16 @@ static bool pose_free(float n, float e)
     if (!cell_blocked(i, j)) {
         return true;
     }
-    /* inflation band around the start (vehicle already close to a wall) */
+    /* inflation band around the start (vehicle already close to a wall):
+     * allowed only without getting any closer to the obstacle than the
+     * vehicle already is (minus a small slack) -- the route must lead out of
+     * the band, not graze the obstacle (a thin pole once slipped through) */
     const float dn = n - start_n;
     const float de = e - start_e;
-    return (occ[i * N + j] < OCC_THR) && ((dn * dn + de * de) <= (start_escape_m * start_escape_m));
+    if ((dn * dn + de * de) > (start_escape_m * start_escape_m)) {
+        return false;
+    }
+    return dist_at(n, e) >= (start_clear_m - ESCAPE_SLACK_M);
 }
 
 /* pose after `s` metres along curvature k (exact arc) */
@@ -407,6 +566,82 @@ static bool analytic_shot(const ha_node_t *a, float gn, float ge, int *np)
     return true;
 }
 
+/* ---- elastic band ("pull the rope tight") --------------------------------
+ * The Hybrid A* path is a chain of beads. Each iteration a bead moves by
+ *   tension:   towards the midpoint of its neighbours (the rope shortens and
+ *              straightens, like pulling both ends),
+ *   repulsion: away from obstacles, k (d0 - d) along the distance gradient,
+ *              inside the clearance d0 (like two equal magnetic poles),
+ * never into the inflated (forbidden) area. Ends stay fixed. Beads are
+ * resampled to an even spacing so the rope does not bunch up. */
+#define EB_ITER       80
+#define EB_SPACING_M  0.75f
+#define EB_STEP_MAX   0.2f
+#define EB_K_TENSION  0.5f
+#define EB_K_REPEL    0.6f
+
+static int resample(int np, float spacing)
+{
+    static float rn[HA_PATH_MAX];
+    static float re[HA_PATH_MAX];
+    int out = 0;
+    rn[out] = path_n[0];
+    re[out] = path_e[0];
+    out++;
+    float carry = 0.0f;
+    for (int k = 1; (k < np) && (out < (HA_PATH_MAX - 1)); k++) {
+        const float dn = path_n[k] - path_n[k - 1];
+        const float de = path_e[k] - path_e[k - 1];
+        const float len = sqrtf(dn * dn + de * de);
+        float s = spacing - carry;
+        while ((s < len) && (out < (HA_PATH_MAX - 1))) {
+            rn[out] = path_n[k - 1] + dn * s / len;
+            re[out] = path_e[k - 1] + de * s / len;
+            out++;
+            s += spacing;
+        }
+        carry = len - (s - spacing);
+    }
+    rn[out] = path_n[np - 1];
+    re[out] = path_e[np - 1];
+    out++;
+    for (int k = 0; k < out; k++) { path_n[k] = rn[k]; path_e[k] = re[k]; }
+    return out;
+}
+
+static int elastic_band(int np)
+{
+    const float d0 = (float)infl_r * FC_PLANNER_RES_M + 1.0f;   /* clearance wanted */
+    np = resample(np, EB_SPACING_M);
+    for (int it = 0; it < EB_ITER; it++) {
+        for (int k = 1; k < (np - 1); k++) {
+            float mn = EB_K_TENSION * (0.5f * (path_n[k - 1] + path_n[k + 1]) - path_n[k]);
+            float me = EB_K_TENSION * (0.5f * (path_e[k - 1] + path_e[k + 1]) - path_e[k]);
+            float gn;
+            float ge;
+            const float d = FC_Planner_Distance(path_n[k], path_e[k], &gn, &ge);
+            if (d < d0) {
+                mn += EB_K_REPEL * (d0 - d) * gn;
+                me += EB_K_REPEL * (d0 - d) * ge;
+            }
+            const float m = sqrtf(mn * mn + me * me);
+            if (m > EB_STEP_MAX) { mn *= EB_STEP_MAX / m; me *= EB_STEP_MAX / m; }
+            const float tn = path_n[k] + mn;
+            const float te = path_e[k] + me;
+            /* the bead and both rope segments must stay out of the forbidden area */
+            if (pose_free(tn, te) && los_free(path_n[k - 1], path_e[k - 1], tn, te) &&
+                los_free(tn, te, path_n[k + 1], path_e[k + 1])) {
+                path_n[k] = tn;
+                path_e[k] = te;
+            }
+        }
+        if ((it % 20) == 19) {
+            np = resample(np, EB_SPACING_M);
+        }
+    }
+    return np;
+}
+
 /* Reduce the dense path to waypoints: extend each segment while every skipped
  * point stays within `tol` of the chord and the chord is collision free. */
 static int simplify(int np, float tol, float *out_ne, int max_pts)
@@ -438,7 +673,54 @@ static int simplify(int np, float tol, float *out_ne, int max_pts)
     return out;
 }
 
+static int plan_core(float n0, float e0, float yaw0, float n1, float e1, float *out_ne, int max_pts);
+
 int FC_Planner_Plan(float n0, float e0, float yaw0, float n1, float e1, float *out_ne, int max_pts)
+{
+    int gi;
+    int gj;
+    if ((out_ne == NULL) || (max_pts < 1) || !cell_of(n1, e1, &gi, &gj)) {
+        return -1;
+    }
+    if (!cell_blocked(gi, gj)) {
+        return plan_core(n0, e0, yaw0, n1, e1, out_ne, max_pts);
+    }
+    if (occ[gi * N + gj] >= OCC_THR) {
+        return -1;   /* the goal itself is an obstacle */
+    }
+    /* goal inside the safety margin of an obstacle (a mission point close to
+     * a wall): plan to the nearest free cell, then fly the last straight bit */
+    int best = -1;
+    int bd = 0x7FFFFFFF;
+    const int r = infl_r + 1;
+    for (int di = -r; di <= r; di++) {
+        for (int dj = -r; dj <= r; dj++) {
+            const int a = gi + di;
+            const int b = gj + dj;
+            const int d2 = di * di + dj * dj;
+            if ((a < 0) || (a >= N) || (b < 0) || (b >= N) || (d2 > r * r) || (d2 >= bd)) { continue; }
+            if (cell_blocked(a, b)) { continue; }
+            if (!los_free_raw(origin_n + ((float)a + 0.5f) * FC_PLANNER_RES_M,
+                              origin_e + ((float)b + 0.5f) * FC_PLANNER_RES_M, n1, e1)) { continue; }
+            bd = d2;
+            best = a * N + b;
+        }
+    }
+    if ((best < 0) || (max_pts < 2)) {
+        return -1;
+    }
+    const float an = origin_n + ((float)(best / N) + 0.5f) * FC_PLANNER_RES_M;
+    const float ae = origin_e + ((float)(best % N) + 0.5f) * FC_PLANNER_RES_M;
+    const int n = plan_core(n0, e0, yaw0, an, ae, out_ne, max_pts - 1);
+    if (n < 1) {
+        return -1;
+    }
+    out_ne[2 * n] = n1;
+    out_ne[2 * n + 1] = e1;
+    return n + 1;
+}
+
+static int plan_core(float n0, float e0, float yaw0, float n1, float e1, float *out_ne, int max_pts)
 {
     int si;
     int sj;
@@ -460,6 +742,8 @@ int FC_Planner_Plan(float n0, float e0, float yaw0, float n1, float e1, float *o
     start_n = n0;
     start_e = e0;
     start_escape_m = ((float)infl_r + 1.0f) * FC_PLANNER_RES_M;
+    update_dist();
+    start_clear_m = dist_at(n0, e0);
     heuristic_from(gi, gj);
     if (!cell_blocked(si, sj) && (h2d[si * N + sj] == H_INF)) {
         return -1;   /* no grid path at all: Hybrid A* cannot find one either */
@@ -469,8 +753,18 @@ int FC_Planner_Plan(float n0, float e0, float yaw0, float n1, float e1, float *o
     memset(closed_hdg, 0, sizeof(closed_hdg));
     heap_n = 0U;
     uint32_t used = 1U;
-    nodes[0] = (ha_node_t){ n0, e0, wrap_pi(yaw0), 0.0f, 0U, 0, 0U };
+    const bool any_heading = !isfinite(yaw0);
+    nodes[0] = (ha_node_t){ n0, e0, any_heading ? 0.0f : wrap_pi(yaw0), 0.0f, 0U, 0, 0U };
     heap_push((uint32_t)(100.0f * heuristic(n0, e0, n1, e1)), 0U);
+    if (any_heading) {
+        /* hovering: every heading is a free start (children of node 0, same spot) */
+        for (int b = 1; b < HA_BINS; b++) {
+            nodes[used] = (ha_node_t){ n0, e0, wrap_pi((float)b * (2.0f * PI_F / (float)HA_BINS)),
+                                       0.0f, 0U, 0, 0U };
+            heap_push((uint32_t)(100.0f * heuristic(n0, e0, n1, e1)), used);
+            used++;
+        }
+    }
     int goal_node = -1;
     int np = 0;
 
@@ -568,6 +862,9 @@ int FC_Planner_Plan(float n0, float e0, float yaw0, float n1, float e1, float *o
         }
     }
     np = w;
+
+    /* pull the rope tight between the obstacles (elastic band) */
+    np = elastic_band(np);
 
     /* coarser simplification if the waypoint budget is too small */
     for (float tol = HA_SIMPLIFY; tol < 20.0f; tol *= 2.0f) {

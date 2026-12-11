@@ -1986,3 +1986,106 @@ gcc -std=c11 -Wall -Wextra -ICore/Inc tests/test_fc_math.c Core/Src/fc_*.c \
 
 `run_qgc_sitl.sh` cần pymavlink (`pip install pymavlink`); trên máy này dùng bản trong
 `/tmp/pymavlink-runtime`, script tự thêm vào PYTHONPATH nếu thư mục đó tồn tại.
+
+## Nhật ký phiên 11/12/2026 (tiếp 2) — né vật cản mượt: trường đẩy "nam châm" + "kéo dây", hiển thị trên Gazebo
+
+Mục tiêu: drone né vật cản mượt bằng lực đẩy cùng cực kiểu nam châm (trường thế nhân tạo)
+và tự tìm quỹ đạo mới tới đích kiểu kéo dây (elastic band), hiển thị trên Gazebo GUI.
+
+### Đã triển khai
+
+- **Trường khoảng cách** (`fc_planner.c`): biến đổi chamfer 5/7 từ các ô vật cản, lưu theo
+  decimét, chỉ tính lại khi bản đồ đổi. `FC_Planner_Distance()` nội suy song tuyến và trả về
+  gradient hướng ra xa vật cản. `FC_Planner_GetOccupied()` xuất các ô vật cản để vẽ.
+- **Kéo dây** (`elastic_band`): sau Hybrid A*, đường được chia lại đều 0,75 m rồi lặp 80 lần.
+  Mỗi điểm bị kéo về trung điểm của hai điểm kề (lực căng dây) và bị đẩy xa vật cản khi gần
+  hơn d0 = lề an toàn + 1 m. Mỗi bước dịch tối đa 0,2 m và không bao giờ đi vào vùng lề.
+- **Lực đẩy nam châm** (`FC_Avoid_Repulse`): F = K(1/d − 1/R)/d², với R = 2,5 m, K = 1, giới
+  hạn 1,2 m, qua bộ lọc thông thấp τ = 0,4 s, rồi cộng vào setpoint vị trí ở mỗi chu kỳ.
+- **Bo góc** (`fc_mission.c`): các điểm vòng do bộ né thêm vào không còn là điểm dừng. Cách
+  góc 1,5 m, tham chiếu rời đường thẳng và đi theo đường cong Bezier bậc 2, với tốc độ
+  v = min(cruise, √(a·R)). Góc gắt hơn 150° vẫn dừng. `move_ref` cho phép tới đích với
+  tốc độ khác 0.
+- **Lập lại quỹ đạo:** giữ tốc độ tham chiếu khi chuyển sang quỹ đạo mới. Hai lần lập
+  cách nhau ít nhất 0,4 s.
+- **Hybrid A* xuất phát theo hướng bay:** khi drone đang bay, hướng xuất phát là hướng vận
+  tốc; khi drone gần như đứng yên (< 0,5 m/s) thì cho phép mọi hướng. Hướng mũi drone (yaw)
+  không còn ràng buộc hướng đi, vì drone 4 cánh không cần quay mũi để bay theo hướng khác.
+- **Khe hẹp:** mỗi lần lập, planner chạy với lề 1,5 m và với lề 1,0 m. Đường hẹp được chọn
+  khi đường theo lề 1,5 m không tồn tại hoặc dài hơn 1,4 lần + 3 m. Lề 1,5 m được khôi phục
+  khi drone đã quay về chặng mission thật và ra chỗ trống.
+- **Lọc nhiễu bản đồ:** một ô cần ít nhất 2 lần lidar trúng mới thành vật cản (OCC_THR 5).
+- **Điểm mission nằm trong lề an toàn** (nhưng không trùng vật cản): planner đi tới ô trống
+  gần nhất rồi bay đoạn thẳng cuối tới điểm đó.
+- **Hiển thị trên Gazebo** (`viz_markers.py`, dịch vụ `/marker` của GUI):
+  - quỹ đạo hiện tại: đường xanh lá;
+  - lực đẩy: mũi tên đỏ, phóng to 3 lần;
+  - ô vật cản trên bản đồ: chấm cam.
+
+  Việc vẽ chạy trong tiến trình con qua pipe không chặn, khung hình bị bỏ nếu pipe đầy.
+  Tắt bằng `GZ_VIZ=0`.
+- **Console:** gõ được nhiều lệnh trên một dòng, ví dụ
+  `mission load square_circle; arm; mode mission`.
+- `run_qgc_sitl.sh` dùng `/usr/bin/python3`: `.venv` không có `gz.transport`.
+- Khi không tìm được đường, log bay ghi thêm sự kiện `blocked_map` chứa toàn bộ bản đồ vật
+  cản lúc đó, để chạy lại offline.
+
+### Lỗi tìm ra và đã sửa trong phiên
+
+1. **Vẽ marker làm đứng vòng điều khiển 5 s.** Khi không có GUI, pipe ghi kiểu chặn treo cả
+   vòng điều khiển, làm drone lật. Đã chuyển sang pipe không chặn và đo lại: lần gửi chậm
+   nhất 6 ms.
+2. **Quy tắc "thoát lề an toàn" cho đi sát cột mảnh.** Drone ở trong lề, cách tâm cột 1,4 m;
+   quỹ đạo mới sượt cột ở khoảng 0,25 m và drone đâm cột ở (20; 7). Giờ trong lề, đường đi
+   không được gần vật cản hơn vị trí xuất phát quá 0,15 m.
+3. **`PathClear` cho đi xuyên tường.** Lề của drone nối liền với lề của bức tường phía trước,
+   nên đường thẳng xuyên qua góc tòa nhà vẫn được coi là thông. Drone đã đâm mặt đông
+   `bldg_route_block`, bị lật, và mô phỏng phải đặt lại drone. Áp dụng cùng quy tắc như
+   lỗi 2.
+4. **Ô vật cản ảo do nhiễu lidar.** Các tia nhiễu đơn lẻ tạo ô vật cản ở chỗ trống, làm điểm
+   mission (20; 0) rơi vào lề nên drone báo không tìm được đường. Sửa bằng ngưỡng 2 lần
+   trúng và cách xử lý điểm mission nằm trong lề nói ở trên.
+
+### Đã kiểm chứng (Gazebo SIL trên GUI; cảm biến, vật cản là mô phỏng)
+
+- **Unit test C:** ALL TESTS PASSED. Các test mới:
+  - `test_planner_escape_keeps_clear`: cột mảnh, quỹ đạo cách tâm cột tối thiểu 1,54 m.
+  - `test_planner_no_shortcut_through_wall`: chính bản đồ 68 ô ghi được lúc va chạm; quỹ
+    đạo cách tòa nhà tối thiểu 1,60 m. Test này báo lỗi khi gỡ bản sửa `PathClear`.
+  - `test_mission_detour_corner_rounding`: góc 90°, tốc độ qua góc tối thiểu 1,5 m/s, cắt
+    góc 0,53 m.
+- **Mission `straight`, bay trên GUI** (trước bản sửa 2–4):
+
+  | | Chỉ Hybrid A* | + dây + nam châm | + bo góc |
+  |---|---|---|---|
+  | Cách mặt tòa nhà | 1,95 m | 2,07 m | 1,93 / 1,39 m |
+  | Nghiêng tối đa | 15,3° | 16,8° | 13,5° / 13,9° |
+  | Jerk RMS | 4,29 | 4,10 | 4,07 / 2,78 |
+  | Thời gian bay | 77 s | 68 s | 48 / 49 s |
+
+- **Mission `square_circle`, bản cuối, bay trên GUI** (`flight-20261211-095204.csv`):
+  - Đi qua giữa tòa nhà và hai cột mảnh, tới (20; 20), bay vòng quanh tháp (LOITER), RTL,
+    rồi hạ cánh tại (0,00; 0,01).
+  - 4 lần lập quỹ đạo, không bị kẹt, bộ chống lật không phải can thiệp.
+  - Khoảng cách gần nhất tới bề mặt: cột 1,38 m, tòa nhà 2,21 m, `city_2` 3,08 m.
+  - Nghiêng tối đa 16,6°, jerk RMS 3,10.
+
+### Chưa kiểm chứng / còn tồn tại
+
+- Bản cuối mới bay đúng 1 chuyến `square_circle`. Các bản trước cho kết quả khác nhau giữa
+  các lần bay cùng mission (kẹt, đi vòng, va chạm) do nhiễu lidar. Cần bay lặp nhiều lần,
+  cả `straight`, trước khi coi là ổn định.
+- Chế độ khe hẹp (lề 1,0 m) chưa được quan sát kích hoạt trong một chuyến bay thật.
+- Cột cách drone 1,38 m là sát. Lực đẩy chỉ giới hạn 1,2 m nên không bảo đảm khoảng cách
+  khi bay nhanh.
+- Tất cả chỉ là mô phỏng: chưa có dữ liệu lidar hay bay thật nào trên phần cứng.
+
+### Câu lệnh
+
+```bash
+# Gazebo GUI với bãi vật cản (GZ_USE_IGPU=1 nếu driver NVIDIA vừa cập nhật mà chưa reboot)
+GZ_WORLD=obstacle_course bash gazebo_sim/run_gazebo.sh -g
+# Bộ điều khiển + QGC (terminal 2); marker vẽ tự động, tắt bằng GZ_VIZ=0
+bash gazebo_sim/run_qgc_sitl.sh
+# Trong MAVLink Console của QGC:
+#   mission load square_circle; arm; mode mission

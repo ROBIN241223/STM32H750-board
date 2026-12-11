@@ -462,6 +462,8 @@ class Mission(ctypes.Structure):
         ('loiter_phase', ctypes.c_float), ('loiter_t', ctypes.c_float),
         ('paused', ctypes.c_uint32), ('revision', ctypes.c_uint32),
         ('leg_start_x', ctypes.c_float), ('leg_start_y', ctypes.c_float),
+        ('blending', ctypes.c_uint32), ('blend_t', ctypes.c_float),
+        ('blend_p0', ctypes.c_float * 2), ('blend_p2', ctypes.c_float * 2),
     ]
 
 
@@ -501,6 +503,8 @@ class AvoidState(ctypes.Structure):
         ('horizon_m', ctypes.c_float), ('check_period_s', ctypes.c_float),
         ('timer_s', ctypes.c_float), ('status', ctypes.c_uint32),
         ('replans', ctypes.c_uint32), ('waiting', ctypes.c_uint32),
+        ('push_ned', ctypes.c_float * 2), ('clearance_m', ctypes.c_float),
+        ('narrow', ctypes.c_uint32), ('nominal_inflate_m', ctypes.c_float),
     ]
 
 
@@ -512,6 +516,9 @@ _lib.FC_Planner_Init.restype = None
 _lib.FC_Planner_AddScan.argtypes = [ctypes.POINTER(ctypes.c_float), ctypes.c_uint32] + [ctypes.c_float] * 6
 _lib.FC_Planner_AddScan.restype = None
 _lib.FC_Planner_OccupiedCount.restype = ctypes.c_uint32
+_lib.FC_Planner_GetOccupied.argtypes = [ctypes.POINTER(ctypes.c_float), ctypes.c_uint32]
+_lib.FC_Planner_GetOccupied.restype = ctypes.c_uint32
+VIZ_MAX_CELLS = 3000
 _lib.FC_Avoid_Init.argtypes = [ctypes.POINTER(AvoidState), ctypes.c_float]
 _lib.FC_Avoid_Init.restype = None
 _lib.FC_Avoid_Update.argtypes = [ctypes.POINTER(AvoidState), ctypes.POINTER(Mission),
@@ -520,6 +527,9 @@ _lib.FC_Avoid_Update.restype = ctypes.c_uint32
 _lib.FC_Avoid_Decision.argtypes = [ctypes.POINTER(AvoidState), ctypes.POINTER(Mission),
                                    ctypes.POINTER(EstimatorState), ctypes.c_uint32]
 _lib.FC_Avoid_Decision.restype = ctypes.c_bool
+_lib.FC_Avoid_Repulse.argtypes = [ctypes.POINTER(AvoidState), ctypes.POINTER(EstimatorState),
+                                  ctypes.POINTER(PositionSetpoint), ctypes.c_float]
+_lib.FC_Avoid_Repulse.restype = None
 
 # Obstacle avoidance in the SIL: lidar (lidar_sim.py: Gazebo gpu_lidar or ray-cast) -> onboard map
 AVOID = os.environ.get('GZ_AVOID', '1') == '1'
@@ -531,6 +541,8 @@ QGC_ROUTE_MIN_S = 1.0
 MAP_LEVEL_M = 1.0   # new flight level -> fresh map (a low wall does not block a high leg)
 if AVOID:
     from lidar_sim import GzLidar, LidarSim
+    from viz_markers import MarkerViz
+VIZ = None          # avoidance drawn in the Gazebo GUI (GZ_VIZ=0 to turn off)
 DECISION_NAME = {1: 'bay tiep', 2: 'ha canh tai cho', 3: 've diem dau chang', 4: 've Home'}
 
 
@@ -870,7 +882,7 @@ def teleport_to_takeoff(reason, est_cfg, state):
 
 
 def main():
-    global HOME_X, HOME_Y, HOME_Z, LIDAR
+    global HOME_X, HOME_Y, HOME_Z, LIDAR, VIZ
     if os.environ.get('GZ_TELEPORT', '0') == '1':
         set_pose(0.0, 0.0, STAR)  # optional: spawn at STAR altitude
     else:
@@ -942,6 +954,11 @@ def main():
                 print('-> lidar: ray-cast tren hinh hoc world (model khong co lidar)', flush=True)
     scan_next = 0.0
     snap_next = 0.0
+    viz_next = 0.0
+    push_next = 0.0
+    occ_buf = (ctypes.c_float * (2 * VIZ_MAX_CELLS))()
+    if AVOID and VIZ is None and os.environ.get('GZ_VIZ', '1') == '1':
+        VIZ = MarkerViz()
     map_alt = None           # the 2-D obstacle map is valid for one flight level
     last_revision = 0
     qgc_route = None          # re-planned route not yet sent to QGC
@@ -1093,6 +1110,8 @@ def main():
                                          {AVOID_OK: 'ok', AVOID_REPLANNED: 're-planned', AVOID_BLOCKED: 'BLOCKED',
                                           AVOID_WAITING: 'waiting for GCS'}.get(int(avoid.status), '?')),
                         'replans': int(avoid.replans),
+                        'clearance': float(avoid.clearance_m) if AVOID else -1.0,
+                        'push': math.hypot(avoid.push_ned[0], avoid.push_ned[1]) if AVOID else 0.0,
                         'occupied': int(_lib.FC_Planner_OccupiedCount()) if AVOID else 0,
                     }
                 for param_name, param_value in QGC_LINK.take_parameter_updates():
@@ -1250,6 +1269,11 @@ def main():
                     print(f'-> DUNG GIU VI TRI: {why}, cho QGC chon (1..4)', flush=True)
                     log_event(now, 'blocked' if av == AVOID_BLOCKED else 'waiting',
                               'N=%.2f E=%.2f occ=%d' % (st['x'], -st['y'], _lib.FC_Planner_OccupiedCount()))
+                    if av == AVOID_BLOCKED:
+                        # the map the planner failed on, for offline replay of "no route"
+                        k = int(_lib.FC_Planner_GetOccupied(occ_buf, VIZ_MAX_CELLS))
+                        log_event(now, 'blocked_map', ' '.join(
+                            '%.2f,%.2f' % (occ_buf[2 * i], occ_buf[2 * i + 1]) for i in range(k)))
                     if QGC_LINK is not None:
                         QGC_LINK.request_decision(av == AVOID_BLOCKED)
                 last_avoid = av
@@ -1430,6 +1454,26 @@ def main():
                 sp.acceleration_ned[2] = 0.0
                 sp.yaw_ned = state.yaw_rad
                 sp.yawspeed = 0.0
+            elif AVOID and launched and map_alt is not None:
+                # local layer: obstacles push the setpoint away (potential field)
+                _lib.FC_Avoid_Repulse(ctypes.byref(avoid), ctypes.byref(state), ctypes.byref(sp),
+                                      ctypes.c_float(dt))
+                if VIZ is not None and now >= push_next:
+                    push_next = now + 0.2
+                    VIZ.push(state.pos_ned[0], state.pos_ned[1], -state.pos_ned[2],
+                             avoid.push_ned[0], avoid.push_ned[1])
+                if VIZ is not None and now >= viz_next:
+                    viz_next = now + 1.0
+                    alt_now = -float(state.pos_ned[2])
+                    route = [(state.pos_ned[0], state.pos_ned[1], -alt_now)]
+                    for it in c_mission_items(mission)[int(mission.index):]:
+                        if it[0] in (MAV_CMD_NAV_RETURN_TO_LAUNCH, MAV_CMD_NAV_LAND):
+                            route.append((0.0, 0.0, -alt_now))
+                        else:
+                            route.append((it[5], it[6], -(it[7] if it[7] > 0.5 else alt_now)))
+                    VIZ.route(route)
+                    k = int(_lib.FC_Planner_GetOccupied(occ_buf, VIZ_MAX_CELLS))
+                    VIZ.obstacles([(occ_buf[2 * i], occ_buf[2 * i + 1]) for i in range(k)], map_alt)
             ok = _lib.FC_Position_Update(ctypes.byref(pos_cfg), ctypes.byref(state),
                                          ctypes.byref(sp), ctypes.c_float(dt), ctypes.byref(out))
             if not ok or not out.valid:
@@ -1594,6 +1638,8 @@ if __name__ == '__main__':
         time.sleep(0.2)
         if LIDAR is not None:
             LIDAR.close()
+        if VIZ is not None:
+            VIZ.close()
         if QGC_LINK is not None:
             QGC_LINK.close()
         print('done', flush=True)

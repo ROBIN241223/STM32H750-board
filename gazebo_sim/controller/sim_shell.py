@@ -6,6 +6,7 @@ controller publishes in `link.snapshot` (estimator, mission, motors, planner)
 and drive the same arm / takeoff / land / mode paths as the equivalent MAVLink
 commands. Sensor values are simulated (Gazebo).
 """
+import re
 import math
 import os
 
@@ -45,9 +46,13 @@ class SimShell:
             if ch in '\r\n':
                 line, self.buf = self.buf.strip(), ''
                 out.append('\n')
-                if line:
+                # several commands on one line: "mission load straight; arm; mode mission"
+                for part in re.split(r'[;,]', line):
+                    part = part.strip()
+                    if not part:
+                        continue
                     try:
-                        out.append(self.run(line))
+                        out.append(self.run(part))
                     except Exception as exc:          # never let a typo kill the link
                         out.append(f'error: {exc}\n')
                 out.append(PROMPT)
@@ -160,5 +165,6 @@ class SimShell:
 
     def _avoid(self):
         s = self._snap()
-        return ('avoid: %s, re-plans %d, occupied cells %d (0.5 m grid, simulated lidar)\n' % (
-            s['avoid_status'], s['replans'], s['occupied']))
+        return ('avoid: %s, re-plans %d, occupied cells %d (0.5 m grid, simulated lidar)\n'
+                '  nearest obstacle %.1f m, repulsion push %.2f m\n' % (
+                    s['avoid_status'], s['replans'], s['occupied'], s['clearance'], s['push']))

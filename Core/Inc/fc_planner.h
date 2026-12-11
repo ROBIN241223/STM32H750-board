@@ -8,8 +8,11 @@
  * inflated by the vehicle radius + safety margin. Hybrid A* searches that
  * inflated grid over (north, east, heading) with arcs of bounded curvature
  * (turn radius FC_PLANNER_TURN_R_M), guided by a 2-D Dijkstra distance to the
- * goal, and closes with an analytic arc + straight shot. The resulting path
- * is reduced to waypoints that stay within 0.3 m of it. Unknown space is
+ * goal, and closes with an analytic arc + straight shot. That path is then
+ * pulled tight as an elastic band (tension shortens it, obstacle repulsion
+ * keeps clearance) and reduced to waypoints that stay within 0.3 m of it.
+ * A distance field (FC_Planner_Distance) gives the repulsion ("magnet") used
+ * by the band and by fc_avoid in flight. Unknown space is
  * treated as free, so the plan is re-checked as new scans arrive.
  *
  * Storage is static (~380 KB at 160x160); on the STM32H750 it belongs in AXI
@@ -53,14 +56,25 @@ bool FC_Planner_SegmentFree(float n0, float e0, float n1, float e1, float max_le
  * an obstacle) may leave it: only blocked cells after the first free one count. */
 bool FC_Planner_PathClear(float n0, float e0, float n1, float e1, float max_len_m);
 
-/* Hybrid A* from (n0,e0) flying heading yaw0 (rad, NED) to (n1,e1). Writes the
+/* Hybrid A* from (n0,e0) flying heading yaw0 (rad, NED; NAN = hovering, any
+ * heading is fine: a multicopter needs no turn to start) to (n1,e1). Writes the
  * waypoints after the start, the last one being exactly the goal, into
  * out_ne[2*k] (north) / out_ne[2*k+1] (east). Returns the number of points, or
  * -1 if no path exists inside the map (or the search budget runs out). */
 int FC_Planner_Plan(float n0, float e0, float yaw0, float n1, float e1, float *out_ne, int max_pts);
 
+/* Distance (m) from (n,e) to the nearest occupied cell (capped 25.5 m) and,
+ * if grad_n/grad_e are given, the unit direction pointing away from it. */
+float FC_Planner_Distance(float n, float e, float *grad_n, float *grad_e);
+
 /* number of occupied (non-inflated) cells, for telemetry/tests */
 uint32_t FC_Planner_OccupiedCount(void);
+/* Safety margin around obstacles (m). Changing it re-inflates the map. */
+float FC_Planner_GetInflation(void);
+void FC_Planner_SetInflation(float inflate_m);
+
+/* Centres (north, east) of up to max_cells occupied cells, for display. */
+uint32_t FC_Planner_GetOccupied(float *out_ne, uint32_t max_cells);
 
 #ifdef __cplusplus
 }

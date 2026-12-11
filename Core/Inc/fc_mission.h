@@ -88,6 +88,10 @@ typedef struct {
     uint32_t revision;     /* incremented on every onboard change of items[] */
     float leg_start_x;     /* where the current (non-detour) leg began, NED north */
     float leg_start_y;     /* NED east */
+    uint32_t blending;     /* 1 while the reference rounds a detour corner */
+    float blend_t;         /* Bezier parameter of the corner, 0..1 */
+    float blend_p0[2];     /* corner entry on the incoming leg (N, E) */
+    float blend_p2[2];     /* corner exit on the outgoing leg (N, E) */
 } fc_mission_t;
 
 #ifdef __cplusplus
