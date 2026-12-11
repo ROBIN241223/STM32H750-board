@@ -1839,7 +1839,8 @@ phía trên.
   `MPC_XY_CRUISE`, có leash; LAND bay tới điểm rồi mới hạ; loiter bán kính chính xác,
   dấu bán kính = chiều quay (âm = CCW); hàm sửa mission khi bay (`Insert`, `Remove`,
   `Truncate`, `Pause`, `RestartLeg`) và `revision`.
-- `fc_planner.c` (mới): bản đồ lưới 160×160 ô 0,5 m (±40 m) có phình vật cản, A* 8 hướng,
+- `fc_planner.c` (mới): bản đồ lưới 160×160 ô 0,5 m (±40 m; từ 11/12 tối bản đồ cuộn theo
+  drone, xem phiên "chống đâm tường") có phình vật cản, A* 8 hướng,
   làm mượt line-of-sight. `fc_avoid.c` (mới): kiểm tra đường tới đích, chèn waypoint vòng
   (cờ DETOUR), dừng giữ vị trí khi không có đường, xử lý lựa chọn 1 bay tiếp / 2 hạ cánh
   tại chỗ / 3 về điểm đầu chặng / 4 về Home.
@@ -2089,6 +2090,7 @@ GZ_WORLD=obstacle_course bash gazebo_sim/run_gazebo.sh -g
 bash gazebo_sim/run_qgc_sitl.sh
 # Trong MAVLink Console của QGC:
 #   mission load square_circle; arm; mode mission
+```
 
 ### Bổ sung — bay lặp và mission tới hình trụ (cùng ngày)
 
@@ -2237,12 +2239,128 @@ bash gazebo_sim/run_qgc_sitl.sh
   - Mỗi lần gọi chạy 4 seed. Các lần sau tránh hành lang của tuyến đã có, nên tìm ra đường
     vòng phía khác. Giữ tối đa 3 tuyến khác nhau (lệch > 3 m), sắp theo độ dài.
 - Chuỗi trong `fc_avoid.c`: Hybrid A* (+ đường vòng lưới) → RRT* (lề 1,5 rồi 1,0 m, bay tuyến
-  ngắn nhất) → MPC → tự khám phá → hỏi QGC.
+  ngắn nhất) → MPC → tự khám phá → hỏi QGC. (Thứ tự này đã đổi thành Hybrid A* → MPC → RRT*,
+  xem phiên sau.)
   - Trong lúc bay tuyến RRT*, các chặng được kiểm tra bằng khoảng cách liên tục.
   - Log `replan` ghi `algo=RRT*_N-routes`; lệnh `avoid` hiển thị số tuyến tìm được.
 - Test `test_rrt_two_ways_round`: khối giữa đường → 2 tuyến vòng hai phía (21,8 m mỗi tuyến),
   đều giữ lề 1,5 m. Trong test khe, RRT* (1 tuyến) thay cho MPC. Firmware build sạch.
 - Một lần gọi (4 seed) mất khoảng 15 ms trên PC; trên STM32 chưa đo.
 
-**Chưa kiểm chứng**
+**Chưa kiểm chứng** (lúc viết; RRT* đã bay trên Gazebo ở phiên sau)
 - Chưa bay RRT* trên Gazebo (chưa có chuyến bay nào dùng bản này).
+
+## Nhật ký phiên 11/12/2026 (tối) — RRT* trên Gazebo, vượt đường cụt bằng đổi độ cao, chống đâm tường, Pause, SLAM lidar
+
+Tất cả kết quả dưới đây là **mô phỏng** (Gazebo SIL; lidar, cảm biến và vật cản đều mô phỏng).
+Chưa có gì chạy trên board thật.
+
+### Đã triển khai
+
+**Thứ tự thuật toán tìm đường** (`fc_avoid.c`): Hybrid A* → MPC động lực học → RRT* → tự khám
+phá → đổi độ cao → hỏi QGC (1–4).
+- `final_approach()` dùng chung cho MPC và RRT*: cách đích < 2 m và đoạn thẳng đủ an toàn thì
+  bay thẳng vào. Lỗi nó sửa: RRT* lập lại 513 lần khi đang đứng trên đích.
+
+**Vượt đường cụt bằng đổi độ cao** (`try_level`):
+- Khi mọi thuật toán đều không có đường, drone thử các độ cao +3, −3, +6, −6, +9 … +21 m quanh
+  độ cao ban đầu, trong khoảng 2–30 m.
+- Ở mỗi tầng, bản đồ được xoá rồi quét lại. Các ô thấy được trong lúc lên/xuống tới tầng đó
+  được "giữ": tia lidar đi xuyên qua không xoá chúng. Nếu tia đi xuyên ≥ 4 ô được giữ (đỉnh
+  tường nằm trong dải ±1,5 m), tầng đó bị loại.
+- Vượt được thì chèn một điểm LEVEL ngay trên đích, rồi hạ/lên thẳng xuống đích.
+- Mission không tràn mảng 32 điểm (`make_room` xoá các điểm vòng đã qua). Chặng ngắn hơn
+  1 m không bị kiểm tra lại, tránh việc thử tầng lặp lại trong lúc đang leo.
+
+**Chống đâm tường — bốn lớp** (chạy ở mọi chế độ bay, sau navigator và lực đẩy):
+1. `FC_Avoid_Constrain`: giới hạn vận tốc ngang mà bộ điều khiển vị trí sắp ra lệnh, theo
+   hướng chuyển động, để luôn dừng kịp cách vật cản trên bản đồ 0,85 m
+   (`v·0,4 s + v²/(2·1,2 m/s²)` ≤ quãng trống, dò bằng sphere tracing trên trường khoảng cách).
+   Dưới 0,8 m (lidar không quét) chỉ cho bò 0,5 m/s.
+2. Cất cánh **thẳng đứng** tới đủ độ cao rồi mới bay ngang (`fc_mission.c`). Trước đây
+   mission 1 m bay ngang ở 0,1–0,7 m, thấp hơn lidar, và đâm `bldg_route_block`.
+3. Tốc độ ngang tối đa của bộ điều khiển vị trí = tốc độ hành trình + 1 m/s (trước 12 m/s).
+   Sau khi bộ chống lật can thiệp, drone từng lao về setpoint ở 7–10 m/s.
+4. **Cảm biến khoảng cách hướng xuống** (gpu_lidar 1 tia, `/x500/range_down`, model `x500_nav`)
+   và `FC_Avoid_ConstrainDown`: luôn cách mái/vật bên dưới ít nhất 1 m (mặt đất thì được hạ
+   cánh). Nếu 3 s không hạ tới được đích thì BLOCKED, hỏi QGC. Lỗi nó sửa: waypoint 1 m nằm
+   **trong** một toà nhà 10 m, drone vượt lên rồi hạ thẳng xuống, đậu lên mái.
+
+**Bản đồ cuộn theo drone** (`FC_Planner_Recenter`): cách tâm 10 m thì dịch bản đồ theo drone
+(nguyên ô, giữ những gì đã thấy), không tốn thêm RAM. Lỗi nó sửa: bản đồ cố định ±40 m quanh
+Home nên mặt `bldg_city_4` ở N 42 m nằm ngoài bản đồ. Một lệnh Go here tới N 47,7 m (bên trong
+toà nhà) bay thẳng vào tường ở 3 m/s và lật (log của người dùng `flight-20261211-213515.csv`).
+
+**QGC Pause / Hold**: QGC gửi `DO_REPOSITION` không có toạ độ (hoặc chọn chế độ Hold). Firmware
+giờ dừng navigator **tại vị trí hiện tại** (trước đây lùi về điểm tham chiếu khoảng 1,3 m).
+Chọn Mission thì bay tiếp đúng chặng đang dở; Land/RTL/Go here dùng được khi đang Pause.
+
+**SLAM lidar** (`fc_slam.c/.h`, mới; bật bằng `run_qgc_sitl.sh --slam` hoặc `GZ_SLAM=1`):
+- Định vị N/E không cần GPS, kiểu Hector SLAM: bản đồ log-odds 0,2 m và 0,4 m (80 × 80 m,
+  200 KB). Mỗi lần quét 360 tia được khớp bằng Gauss-Newton để tìm (N, E, hướng).
+- Prior theo vị trí dự đoán và theo hướng của la bàn: SLAM tự cộng dồn hướng thì lệch 3° sau
+  một phút.
+- Giữa hai lần quét, gia tốc kế (đã xoay sang N/E) dự đoán chuyển động: dọc một con phố mà hai
+  bên đều là tường song song, lidar không cho thông tin theo hướng đó. Đã kiểm tra với ground
+  truth: tương quan 0,99.
+- Bản đồ chỉ nhận lần quét mới sau 0,3 m / 0,1 rad di chuyển và khi có ≥ 80 điểm, để vị trí sai
+  không ghi đè bản đồ cũ. Quét ngay từ khi drone còn trên bệ (lúc cất cánh drone trượt 3 m).
+- 2 s không khớp được thì vị trí không còn hợp lệ, vận tốc giảm dần về 0 (lần bay đầu, vận
+  tốc cũ bị cộng dồn làm vị trí trôi hàng km).
+- Gazebo GUI vẽ bản đồ SLAM (chấm xanh lam), quỹ đạo SLAM (tím) và quỹ đạo thật (trắng). Log
+  có sự kiện `slam` mỗi giây với sai số so với vị trí Gazebo. `GZ_SLAM_FEED=0` chạy SLAM song
+  song mà không dùng; `GZ_SLAM_REC=file` ghi lại các lần quét để phát lại offline.
+
+**Lệnh chạy** (`run_qgc_sitl.sh`): thêm `--slam` và `--stop`. Khi một bộ điều khiển khác đang
+giữ Gazebo, script báo PID và terminal của nó.
+
+### Đã kiểm chứng (Gazebo SIL)
+
+- Unit test C: ALL TESTS PASSED. Firmware `make` build sạch (fc_slam/fc_avoid chưa được gọi
+  trong `flight_controller.c`; `.bss` hiện 153 KB, cộng 200 KB bản đồ SLAM vẫn vừa AXI SRAM
+  512 KB). Test mới:
+  - `test_avoid_rrt_final_approach_settles`: hỏng khi gỡ bản sửa, đạt khi có.
+  - `test_avoid_level_over_dead_end`: vượt lên ở 11 m, về đích ở 5 m.
+  - `test_avoid_level_under_dead_end`: chui dưới ở 2 m.
+  - `test_avoid_level_under_too_low_blocks`: khe quá thấp → BLOCKED.
+  - `test_avoid_constrain_stops_before_wall`: setpoint sau tường 10 m, drone dừng cách mặt
+    tường 0,75 m.
+  - `test_mission_takeoff_vertical_first`.
+  - `test_avoid_floor_over_roof`: cách mái ≥ 1 m, BLOCKED sau 4,7 s, vẫn hạ được xuống đất.
+  - `test_planner_rolling_map_stops_beyond_40m`: dừng 0,85 m trước mặt tường ở N 42 m.
+  - `test_slam_tracks_loop`: vòng 46 s, sai số ≤ 0,20 m.
+- RRT* trên Gazebo (`cylinder.plan`): tới đích lệch 0,06 m, hạ cánh, cách toà nhà 1,00 m.
+- Hình trụ người dùng đặt (`cylinder3.plan`), hành lang bị bịt kín: khám phá 3 lần, loại 3 tầng
+  (7,9 / 10,9 / 13,9 m), vượt ở 16,9 m, tới trên hình trụ lệch 0,02 m, hạ về 5 m, RTL, hạ cánh.
+  (Bản này chưa có chống đâm tường: cách `bldg_city_1` còn 0,23 m.)
+- Khoảng cách nhỏ nhất tới vật cản, trước và sau chống đâm tường:
+
+  | Chuyến | Trước | Sau |
+  |---|---|---|
+  | Mission 1 m của người dùng (log 19:34) | 0,08 m (đâm) | 0,83 m, báo BLOCKED vì waypoint trong nhà, về Home |
+  | `cylinder3` hành lang mở | 0,32 m | 1,17 m |
+  | Go here vào trong `bldg_city_4` | lật (đâm ở 3 m/s) | 0,84 m; vòng qua toà nhà, BLOCKED, về Home |
+
+- Pause từ QGC (`gcs_emulator --pause 0,8`): drone dừng, bay tiếp, hoàn thành mission.
+- SLAM điều khiển drone bay `cylinder3` (không dùng vị trí Gazebo): tới hình trụ, về Home,
+  hạ cánh; sai số khoảng 0,3 m, lớn nhất 1,1 m; cách vật cản ≥ 0,94 m.
+
+### Chưa kiểm chứng / còn tồn tại
+
+- SLAM lệch tới 1,1 m ở vùng trống, nơi lidar có ít điểm; `check_track` đánh FAIL 3 chặng ở đó
+  vì lệch đường. Bản đồ SLAM chưa cuộn: xa Home quá 40 m thì mất định vị.
+- Thuật toán kéo dây (`elastic_band`) chỉ áp dụng cho Hybrid A*; tuyến RRT* chỉ cắt góc tham
+  lam, tuyến MPC giữ nguyên.
+- Chống đâm tường chỉ biết những gì lidar ngang (một mặt phẳng) và cảm biến hướng xuống thấy:
+  vật mảnh ở độ cao khác, dây điện, vật thể dưới 0,8 m khi bay thấp thì không thấy.
+- Pause chỉ thử bằng emulator, chưa thử bằng nút của QGC thật trong phiên này.
+- Chưa chạy trên STM32H750: thời gian giải RRT*/MPC/SLAM trên board chưa đo.
+
+### Câu lệnh
+
+```bash
+bash gazebo_sim/run_gazebo_gui.sh                 # Gazebo GUI
+bash gazebo_sim/run_qgc_sitl.sh                   # bộ điều khiển cho QGC (vị trí từ Gazebo)
+bash gazebo_sim/run_qgc_sitl.sh --slam            # ... vị trí từ SLAM lidar
+bash gazebo_sim/run_qgc_sitl.sh --stop            # dừng bộ điều khiển còn sót
+```

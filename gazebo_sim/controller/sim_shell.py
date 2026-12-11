@@ -167,7 +167,11 @@ class SimShell:
         s = self._snap()
         return ('avoid: %s, re-plans %d, occupied cells %d (0.5 m grid, simulated lidar)\n'
                 '  nearest obstacle %.1f m, repulsion push %.2f m\n'
-                '  route search: %s, MPC solutions used %d, RRT* routes used %d (last search: %d ways round)\n' % (
+                '  route search: %s, MPC solutions used %d, RRT* routes used %d (last search: %d ways round)\n'
+                '  flight levels tried at dead ends %d, flying level: %s\n' % (
                     s['avoid_status'], s['replans'], s['occupied'], s['clearance'], s['push'],
                     'MPC (dynamics)' if s.get('mpc') else ('RRT*' if s.get('rrt') else 'Hybrid A*'),
-                    s.get('mpc_plans', 0), s.get('rrt_plans', 0), s.get('rrt_routes', 0)))
+                    s.get('mpc_plans', 0), s.get('rrt_plans', 0), s.get('rrt_routes', 0),
+                    s.get('level_probes', 0),
+                    'mission altitude' if s.get('level_alt', float('nan')) != s.get('level_alt', float('nan'))
+                    else '%.1f m' % s['level_alt']))

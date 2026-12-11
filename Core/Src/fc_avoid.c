@@ -37,6 +37,19 @@ void FC_Avoid_Init(fc_avoid_t *avoid, float horizon_m)
     avoid->mpc = 0U;
     avoid->mpc_plans = 0U;
     avoid->mpc_clear_m = 0.0f;
+    avoid->level_probes = 0U;
+    avoid->level_rejects = 0U;
+    avoid->level_k = 0U;
+    avoid->level_base_alt = NAN;
+    avoid->level_alt = NAN;
+    avoid->level_goal_ne[0] = NAN;
+    avoid->level_goal_ne[1] = NAN;
+    avoid->map_alt = NAN;
+    avoid->map_pending = 0U;
+    avoid->cp_limited = 0U;
+    avoid->cp_v_allow = -1.0f;
+    avoid->floor_alt = NAN;
+    avoid->floor_hold_s = 0.0f;
     FC_Mpc_Reset();
 }
 
@@ -115,15 +128,32 @@ static bool leg_goal(const fc_mission_t *m, uint32_t k, float *n, float *e, floa
 
 static bool is_detour(const fc_mission_item_t *it)
 {
-    /* the PAUSE_AFTER point of a "go back" order is a target, not a detour */
+    /* the PAUSE_AFTER point of a "go back" order is a target, not a detour;
+     * so is the point above a mission point at a new flight level */
     return ((it->flags & FC_MISSION_ITEM_DETOUR) != 0U) &&
-           ((it->flags & FC_MISSION_ITEM_PAUSE_AFTER) == 0U);
+           ((it->flags & (FC_MISSION_ITEM_PAUSE_AFTER | FC_MISSION_ITEM_LEVEL)) == 0U);
 }
 
 static void remove_detours_at(fc_mission_t *m, uint32_t index)
 {
     while ((index < m->count) && is_detour(&m->items[index])) {
         FC_Mission_Remove(m, index);
+    }
+}
+
+/* the mission array keeps the items already flown; when `need` more would
+ * not fit, drop onboard-inserted points already passed (the GCS gets the
+ * shorter mission with the next upload) */
+static void make_room(fc_mission_t *m, uint32_t need)
+{
+    uint32_t k = 0U;
+    while (((m->count + need) > FC_MISSION_MAX_ITEMS) && (k < m->index)) {
+        if ((m->items[k].flags & FC_MISSION_ITEM_DETOUR) != 0U) {
+            FC_Mission_Remove(m, k);
+            m->index--;
+        } else {
+            k++;
+        }
     }
 }
 
@@ -134,6 +164,11 @@ static uint32_t insert_detours(fc_mission_t *m, uint32_t index, const float *pts
 {
     uint32_t inserted = 0U;
     const int n = n_pts - skip_last;
+    if (n > 0) {
+        const uint32_t before = m->index;
+        make_room(m, (uint32_t)n);
+        index -= before - m->index;             /* items before it may have gone */
+    }
     for (int k = 0; k < n; k++) {
         fc_mission_item_t it = { FC_MISSION_NAV_WAYPOINT, 0.0f, 0.0f, 0.0f, NAN,
                                  pts[2 * k], pts[2 * k + 1], alt, FC_MISSION_ITEM_DETOUR };
@@ -161,6 +196,106 @@ static bool segment_clear(float n0, float e0, float n1, float e1, float clear)
     return true;
 }
 
+/* final approach after a fallback planner (MPC or RRT*): next to the goal and
+ * the straight leg in keeps the hard clearance, so fly straight in. Re-planning
+ * there restarts the leg on every check and the vehicle never settles on the
+ * goal (seen in Gazebo: 500+ RRT* re-plans hovering on a goal in a 3 m gap).
+ * Returns true when handled; avoid->status is set. */
+static bool final_approach(fc_avoid_t *avoid, fc_mission_t *m, uint32_t g,
+                           float pn, float pe, float gn, float ge)
+{
+    if ((hypotf(gn - pn, ge - pe) >= FC_AVOID_MPC_FINAL_M) ||
+        !segment_clear(pn, pe, gn, ge, FC_MPC_HARD_CLEAR_M)) {
+        return false;
+    }
+    avoid->status = FC_AVOID_OK;
+    if (m->index != g) {
+        remove_detours_at(m, m->index);
+        m->revision++;
+        FC_Mission_RestartLeg(m);
+        avoid->status = FC_AVOID_REPLANNED;
+    }
+    return true;
+}
+
+/* Dead end at this altitude: climb or descend in place to the next flight
+ * level of FC_AVOID_LEVEL_STEPS and plan again there. The mission gets the
+ * point to stop on at the new level (with a look-around hold) and, unless it
+ * is there already, a LEVEL point above the goal: later re-plans route to it
+ * at the new level, and from it the goal leg is straight down/up. The map is
+ * cleared on entering the new level's band. false: no level left. */
+static bool try_level(fc_avoid_t *avoid, fc_mission_t *m, const fc_estimator_state_t *state,
+                      float gn, float ge)
+{
+    static const float steps[] = FC_AVOID_LEVEL_STEPS;
+    const uint32_t n_steps = (uint32_t)(sizeof(steps) / sizeof(steps[0]));
+    const float alt_now = -state->pos_ned[2];
+    if (!(hypotf(gn - avoid->level_goal_ne[0], ge - avoid->level_goal_ne[1]) < 1.0f)) {
+        avoid->level_k = 0U;                    /* another goal: sequence from the start */
+        avoid->level_goal_ne[0] = gn;
+        avoid->level_goal_ne[1] = ge;
+    }
+    if (avoid->level_k == 0U) {
+        avoid->level_base_alt = alt_now;
+        /* the goal itself inside an obstacle at the mission altitude: no level
+         * leads there - going over it and straight down landed on the roof of
+         * the building the waypoint was in (Gazebo, a 1 m waypoint inside
+         * bldg_route_block). The lidar cannot see a roof under the vehicle. */
+        if (FC_Planner_Distance(gn, ge, NULL, NULL) < FC_AVOID_STOP_M) {
+            avoid->level_k = (uint32_t)(sizeof(steps) / sizeof(steps[0]));
+            return false;
+        }
+    }
+    float lvl = NAN;
+    while (avoid->level_k < n_steps) {
+        const float a = avoid->level_base_alt + steps[avoid->level_k];
+        avoid->level_k++;
+        if ((a >= FC_AVOID_ALT_MIN_M) && (a <= FC_AVOID_ALT_MAX_M) && (fabsf(a - alt_now) > 1.0f)) {
+            lvl = a;
+            break;
+        }
+    }
+    if (isnan(lvl)) {
+        return false;
+    }
+    remove_detours_at(m, m->index);
+    make_room(m, 2U);
+    const uint32_t at = m->index;               /* the goal item (or its LEVEL point) */
+    const fc_mission_item_t probe = { FC_MISSION_NAV_WAYPOINT, FC_AVOID_LEVEL_HOLD_S, 0.0f, 0.0f, NAN,
+                                      state->pos_ned[0], state->pos_ned[1], lvl,
+                                      FC_MISSION_ITEM_DETOUR };
+    if (!FC_Mission_Insert(m, at, &probe)) {
+        return false;
+    }
+    fc_mission_item_t *next = &m->items[at + 1U];
+    if ((next->flags & FC_MISSION_ITEM_LEVEL) != 0U) {
+        next->z = lvl;
+    } else {
+        const fc_mission_item_t above = { FC_MISSION_NAV_WAYPOINT, 0.5f, 0.0f, 0.0f, NAN, gn, ge, lvl,
+                                          FC_MISSION_ITEM_DETOUR | FC_MISSION_ITEM_LEVEL };
+        if (!FC_Mission_Insert(m, at + 1U, &above)) {
+            FC_Mission_Remove(m, at);
+            return false;
+        }
+    }
+    m->revision++;
+    FC_Mission_RestartLeg(m);
+    if (avoid->narrow != 0U) {
+        FC_Planner_SetInflation(avoid->nominal_inflate_m);
+        avoid->narrow = 0U;
+    }
+    avoid->mpc = 0U;
+    avoid->rrt = 0U;
+    avoid->level_alt = lvl;
+    avoid->level_probes++;
+    avoid->replans++;
+    avoid->map_alt = lvl;
+    avoid->map_pending = 1U;
+    avoid->timer_s = -FC_AVOID_REPLAN_HOLDOFF_S;
+    avoid->status = FC_AVOID_REPLANNED;
+    return true;
+}
+
 /* Hybrid A* found nothing: try the MPC on the vehicle dynamics. Inserts its
  * route (slow detours) and returns true, or false when it has no safe route
  * that makes progress either. */
@@ -180,8 +315,8 @@ static bool mpc_route(fc_avoid_t *avoid, fc_mission_t *m, const fc_estimator_sta
         return false;
     }
     remove_detours_at(m, m->index);
-    const uint32_t first = m->index;
     const uint32_t k = insert_detours(m, m->index, pts, n, galt, 0);
+    const uint32_t first = m->index;            /* after make_room */
     for (uint32_t i = 0U; i < k; i++) {
         m->items[first + i].flags |= FC_MISSION_ITEM_SLOW;
     }
@@ -201,6 +336,47 @@ uint32_t FC_Avoid_Update(fc_avoid_t *avoid, fc_mission_t *m,
 {
     if ((avoid == NULL) || (m == NULL) || (state == NULL) || (m->active == 0U)) {
         return FC_AVOID_OK;
+    }
+    /* the map follows the vehicle (it covers +-40 m around its centre) */
+    (void)FC_Planner_Recenter(state->pos_ned[0], state->pos_ned[1]);
+    /* the lidar map belongs to a band of altitudes (see FC_AVOID_MAP_BAND_M) */
+    const float alt_now = -state->pos_ned[2];
+    /* the mission wants to go down to where it cannot (a waypoint inside a
+     * building or under a roof): hold here and ask the GCS */
+    if ((avoid->floor_hold_s >= FC_AVOID_FLOOR_BLOCK_S) && (avoid->waiting == 0U)) {
+        avoid->floor_hold_s = 0.0f;
+        FC_Mission_Pause(m, true);
+        avoid->waiting = 1U;
+        avoid->status = FC_AVOID_BLOCKED;
+        return avoid->status;
+    }
+    if (isnan(avoid->map_alt)) {
+        avoid->map_alt = alt_now;
+    } else if (avoid->map_pending == 1U) {
+        if (fabsf(alt_now - avoid->map_alt) <= FC_AVOID_MAP_BAND_M) {
+            FC_Planner_Clear();                 /* entering the band of a new level: */
+            FC_Planner_SetHold(true);           /* what is seen on the way in stays */
+            avoid->map_pending = 2U;
+        }
+    } else if (avoid->map_pending == 2U) {
+        if (fabsf(alt_now - avoid->map_alt) < 0.3f) {
+            FC_Planner_SetHold(false);          /* on the level */
+            avoid->map_pending = 0U;
+            if (FC_Planner_HeldPasses() >= FC_AVOID_ENDED_PASSES) {
+                /* something seen on the way ends within the band: not enough
+                 * height to it here - on to the next level */
+                avoid->level_rejects++;
+                if (!try_level(avoid, m, state, avoid->level_goal_ne[0], avoid->level_goal_ne[1])) {
+                    FC_Mission_Pause(m, true);
+                    avoid->waiting = 1U;
+                    avoid->status = FC_AVOID_BLOCKED;
+                }
+                return avoid->status;
+            }
+        }
+    } else if (fabsf(alt_now - avoid->map_alt) > FC_AVOID_MAP_BAND_M) {
+        FC_Planner_Clear();
+        avoid->map_alt = alt_now;
     }
     /* tight passage: slow down, whichever planner made the route */
     /* also where the vehicle will be in FC_AVOID_TIGHT_LOOK_S: braking starts
@@ -251,6 +427,8 @@ uint32_t FC_Avoid_Update(fc_avoid_t *avoid, fc_mission_t *m,
     float ge;
     float galt;
     const bool have_goal = (g < m->count) && leg_goal(m, g, &gn, &ge, &galt);
+    avoid->level_alt = (have_goal && ((m->items[g].flags & FC_MISSION_ITEM_LEVEL) != 0U)) ?
+                       m->items[g].z : NAN;
     if (avoid->mpc != 0U) {
         /* receding horizon: leave the MPC when the way to the goal is open
          * again, else re-plan (grid search first, then the MPC) */
@@ -262,20 +440,13 @@ uint32_t FC_Avoid_Update(fc_avoid_t *avoid, fc_mission_t *m,
             avoid->status = FC_AVOID_REPLANNED;
             return avoid->status;
         }
-        /* final approach: re-solving next to the goal would restart the leg
-         * every second and the vehicle would never settle on it */
-        if (have_goal && (hypotf(gn - pn, ge - pe) < FC_AVOID_MPC_FINAL_M) &&
-            segment_clear(pn, pe, gn, ge, FC_MPC_HARD_CLEAR_M)) {
-            if (m->index != g) {
-                remove_detours_at(m, m->index);
-                m->revision++;
-                FC_Mission_RestartLeg(m);
-                avoid->status = FC_AVOID_REPLANNED;
-                return avoid->status;
-            }
-            return FC_AVOID_OK;
+        if (have_goal && final_approach(avoid, m, g, pn, pe, gn, ge)) {
+            return avoid->status;
         }
     } else if (avoid->rrt != 0U) {
+        if (have_goal && final_approach(avoid, m, g, pn, pe, gn, ge)) {
+            return avoid->status;
+        }
         /* an RRT* route is checked the way it was planned: continuous
          * clearance, not the inflated cells (they close its passages) */
         if (have_goal && FC_Planner_PathClear(pn, pe, gn, ge, avoid->horizon_m)) {
@@ -284,7 +455,12 @@ uint32_t FC_Avoid_Update(fc_avoid_t *avoid, fc_mission_t *m,
         if (segment_clear(pn, pe, cn, ce, avoid->rrt_clear_m - 0.1f)) {
             return FC_AVOID_OK;
         }
-    } else if (FC_Planner_PathClear(pn, pe, cn, ce, avoid->horizon_m)) {
+    } else if ((hypotf(cn - pn, ce - pe) < FC_AVOID_SHORT_LEG_M) ||
+               FC_Planner_PathClear(pn, pe, cn, ce, avoid->horizon_m)) {
+        /* a leg (almost) straight up or down - a new flight level, the
+         * descent onto a goal - has nothing ahead to check; next to a wall
+         * its start is inside the margin and the path check would call it
+         * blocked */
         return FC_AVOID_OK;
     }
 
@@ -297,6 +473,12 @@ uint32_t FC_Avoid_Update(fc_avoid_t *avoid, fc_mission_t *m,
     }
     float pts[2 * FC_PLANNER_MAX_PTS];
     const int n = plan_route(avoid, pn, pe, motion_heading(state), gn, ge, pts);
+    /* fallback order: Hybrid A* (above) > MPC on the dynamics > RRT* >
+     * explore > ask the GCS */
+    if ((n < 1) && mpc_route(avoid, m, state, gn, ge, galt)) {
+        avoid->rrt = 0U;
+        return avoid->status;
+    }
     if (n < 1) {
         /* RRT*: whole routes on the continuous distance field, several ways
          * round tried; the shortest is flown. Nominal margin first. */
@@ -320,10 +502,6 @@ uint32_t FC_Avoid_Update(fc_avoid_t *avoid, fc_mission_t *m,
                 return avoid->status;
             }
         }
-    }
-    if ((n < 1) && mpc_route(avoid, m, state, gn, ge, galt)) {
-        avoid->rrt = 0U;
-        return avoid->status;
     }
     if (n < 1) {
         /* no route to the goal on what is mapped so far: fly to the reachable
@@ -352,6 +530,10 @@ uint32_t FC_Avoid_Update(fc_avoid_t *avoid, fc_mission_t *m,
                 return avoid->status;
             }
         }
+    }
+    /* a dead end at this altitude: over it or under it */
+    if ((n < 1) && try_level(avoid, m, state, gn, ge)) {
+        return avoid->status;
     }
     if (n < 1) {
         FC_Mission_Pause(m, true);
@@ -438,6 +620,8 @@ bool FC_Avoid_Decision(fc_avoid_t *avoid, fc_mission_t *m,
     }
     m->revision++;
     avoid->waiting = 0U;
+    avoid->level_k = 0U;                        /* a retry may try the levels again */
+    avoid->floor_hold_s = 0.0f;
     avoid->status = FC_AVOID_OK;
     avoid->timer_s = avoid->check_period_s;   /* re-check the new leg at once */
     FC_Mission_Pause(m, false);
@@ -482,5 +666,103 @@ void FC_Avoid_Repulse(fc_avoid_t *avoid, const fc_estimator_state_t *state,
         if (isfinite(sp->velocity_ned[i])) {
             sp->velocity_ned[i] += avoid->push_v_ned[i];
         }
+    }
+}
+
+/* free length from (n, e) along the unit direction (un, ue) before the
+ * vehicle would come within FC_AVOID_STOP_M of a mapped obstacle; starting
+ * closer than that, before it would come any closer (it may leave) */
+static float free_length(float n, float e, float un, float ue)
+{
+    const float d0 = FC_Planner_Distance(n, e, NULL, NULL);
+    const float lim = (d0 < FC_AVOID_STOP_M) ? (d0 - 0.05f) : FC_AVOID_STOP_M;
+    float t = 0.0f;
+    while (t < FC_AVOID_LOOK_M) {
+        const float d = FC_Planner_Distance(n + t * un, e + t * ue, NULL, NULL);
+        if (d < lim) {
+            return fmaxf(t - 0.25f, 0.0f);      /* distance field is 0.1 m / cell exact */
+        }
+        t += fminf(fmaxf(d - lim, 0.1f), 0.5f); /* sphere tracing, small steps */
+    }
+    return FC_AVOID_LOOK_M;
+}
+
+void FC_Avoid_Constrain(fc_avoid_t *avoid, const fc_estimator_state_t *state,
+                        fc_position_setpoint_t *sp, float kp_xy)
+{
+    if ((avoid == NULL) || (state == NULL) || (sp == NULL) || !(kp_xy > 0.0f)) {
+        return;
+    }
+    const float pn = state->pos_ned[0];
+    const float pe = state->pos_ned[1];
+    (void)FC_Planner_Recenter(pn, pe);          /* also in Hold / Go here, without a mission */
+    const float ffn = isfinite(sp->velocity_ned[0]) ? sp->velocity_ned[0] : 0.0f;
+    const float ffe = isfinite(sp->velocity_ned[1]) ? sp->velocity_ned[1] : 0.0f;
+    /* what the position controller will ask for */
+    const float vn = kp_xy * (sp->position_ned[0] - pn) + ffn;
+    const float ve = kp_xy * (sp->position_ned[1] - pe) + ffe;
+    const float v = sqrtf(vn * vn + ve * ve);
+    avoid->cp_v_allow = -1.0f;
+    if (v < 0.05f) {
+        return;
+    }
+    const float un = vn / v;
+    const float ue = ve / v;
+    float allow;
+    if (-state->pos_ned[2] < FC_AVOID_SENSE_ALT_M) {
+        allow = FC_AVOID_BLIND_SPEED;           /* no lidar scans down here */
+    } else {
+        /* v T + v^2 / (2 a) = L  ->  v = a (sqrt(T^2 + 2 L / a) - T) */
+        const float L = free_length(pn, pe, un, ue);
+        const float a = FC_AVOID_BRAKE_ACC;
+        const float T = FC_AVOID_BRAKE_DELAY_S;
+        allow = a * (sqrtf(T * T + 2.0f * L / a) - T);
+    }
+    if (v <= allow) {
+        return;
+    }
+    /* slow down along the same direction: hold the position here and command
+     * the allowed velocity (no position error left to add speed) */
+    avoid->cp_limited++;
+    avoid->cp_v_allow = allow;
+    sp->position_ned[0] = pn;
+    sp->position_ned[1] = pe;
+    sp->velocity_ned[0] = un * allow;
+    sp->velocity_ned[1] = ue * allow;
+    sp->acceleration_ned[0] = 0.0f;
+    sp->acceleration_ned[1] = 0.0f;
+}
+
+void FC_Avoid_ConstrainDown(fc_avoid_t *avoid, const fc_estimator_state_t *state,
+                            fc_position_setpoint_t *sp, float range_down, float dt)
+{
+    if ((avoid == NULL) || (state == NULL) || (sp == NULL)) {
+        return;
+    }
+    const float alt = -state->pos_ned[2];
+    float below = -1.0f;                        /* height of what is under the vehicle */
+    if (isfinite(range_down) && (range_down > 0.0f)) {
+        below = alt - range_down * cosf(state->roll_rad) * cosf(state->pitch_rad);
+    }
+    if (below < FC_AVOID_GROUND_M) {
+        avoid->floor_alt = NAN;                 /* the ground, or nothing seen */
+        avoid->floor_hold_s = 0.0f;
+        return;
+    }
+    const float floor_alt = below + FC_AVOID_ROOF_CLEAR_M;
+    avoid->floor_alt = floor_alt;
+    if (-sp->position_ned[2] < floor_alt) {
+        sp->position_ned[2] = -floor_alt;
+        if (sp->velocity_ned[2] > 0.0f) {
+            sp->velocity_ned[2] = 0.0f;         /* NED: no descending feed-forward */
+        }
+        if (sp->acceleration_ned[2] > 0.0f) {
+            sp->acceleration_ned[2] = 0.0f;
+        }
+        if (avoid->waiting == 0U) {
+            avoid->floor_hold_s += dt;          /* not while the GCS decides */
+        }
+    } else {
+        avoid->floor_hold_s = 0.0f;
     }
 }

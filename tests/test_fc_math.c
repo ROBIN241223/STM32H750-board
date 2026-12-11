@@ -18,6 +18,7 @@
 #include "fc_rrt.h"
 #include "fc_planner.h"
 #include "fc_avoid.h"
+#include "fc_slam.h"
 #include "imu_icm42688.h"
 #include "imu_port_spi.h"
 
@@ -2088,6 +2089,58 @@ static void test_avoid_mpc_through_gap(void)
            av.rrt_plans, av.mpc_plans, min_clear, vmax_gap, jmax, t);
 }
 
+/* Gazebo regression: hovering on a goal inside a narrow gap on an RRT* route,
+ * a little off it (position tracking error) with the goal nearer the wall, the
+ * leg in failed the RRT* margin and the route was re-planned 500+ times; each
+ * re-plan restarted the leg, so the goal hold never finished. The final
+ * approach now flies straight in, with no re-plan. */
+static void test_avoid_rrt_final_approach_settles(void)
+{
+    fc_mission_config_t cfg;
+    fc_mission_t m;
+    fc_estimator_state_t st;
+    fc_position_setpoint_t sp;
+    fc_avoid_t av;
+    const float dt = 0.02f;
+    FC_Mission_ConfigDefault(&cfg);
+    memset(&st, 0, sizeof(st));
+    st.pos_valid = 1U;
+    st.pos_ned[0] = 11.45f;                         /* held 0.32 m off the goal */
+    st.pos_ned[1] = -4.9f;
+    st.pos_ned[2] = -5.0f;
+    FC_Planner_Init(0.0f, 0.0f, 1.5f);
+    for (float e = -8.25f; e <= -0.7f; e += 0.5f) {    /* walls N=10.25 and N=12.75 */
+        mark_cell(10.25f, e);
+        mark_cell(12.75f, e);
+    }
+    const float d_goal = FC_Planner_Distance(11.15f, -5.0f, NULL, NULL);
+    assert(d_goal < FC_Planner_Distance(st.pos_ned[0], st.pos_ned[1], NULL, NULL) - 0.05f);
+    assert(d_goal < 1.4f);                          /* inside the RRT* margin */
+    FC_Avoid_Init(&av, 15.0f);
+    FC_Mission_Init(&m);
+    assert(FC_Mission_Append(&m, FC_MISSION_NAV_WAYPOINT, 5.0f, 0, 0, NAN, 11.15f, -5.0f, 5.0f));
+    assert(FC_Mission_Start(&m, &st));
+    av.rrt = 1U;                                    /* flying an RRT* route ... */
+    av.rrt_clear_m = 1.5f;                          /* ... planned at the nominal margin */
+    bool finished = false;
+    for (float t = 0.0f; t < 10.0f; t += dt) {
+        (void)FC_Avoid_Update(&av, &m, &st, dt);
+        if (!FC_Mission_Active(&m)) {
+            finished = true;
+            break;
+        }
+        assert(FC_Mission_Update(&cfg, &m, &st, dt, &sp));
+        if (m.index >= m.count) {
+            finished = true;
+            break;
+        }
+    }
+    assert(av.replans == 0U);
+    assert(av.rrt_plans == 0U);
+    assert(finished);                               /* the 5 s hold ran out */
+    printf("test_avoid_rrt_final_approach_settles: 0 re-plans, hold finished OK\n");
+}
+
 /* The straight way is closed by a 60 m U-shaped wall: the route is a 100+ m
  * detour round the end of it. Hybrid A* runs out of its node budget on that;
  * the grid fallback still returns the longer way, and it crosses no wall. */
@@ -2229,11 +2282,309 @@ static void test_avoid_explore_finds_way(void)
            av.explores, av.replans, t);
 }
 
-/* a goal inside a closed box: neither the grid search nor the MPC has a route.
- * The vehicle first flies on its own to the reachable point closest to the
- * goal (outside the box wall); only when nothing gets it closer does it hold
- * and ask the GCS */
+/* box of the level tests: walls round (10, 0) from N 6.25 to 13.75 and
+ * E -4.25 to 4.25, from `box_bottom` m (0: on the ground, else hanging, a
+ * way under) up to `top` m (INFINITY: no way over) */
+static float box_bottom;
+
+static bool box_occ(float n, float e, float alt, float top)
+{
+    if ((alt > top) || (alt < box_bottom)) {
+        return false;
+    }
+    const int i = (int)floorf(n / 0.5f);
+    const int j = (int)floorf(e / 0.5f);
+    const float cn = ((float)i + 0.5f) * 0.5f;
+    const float ce = ((float)j + 0.5f) * 0.5f;
+    const bool side = ((fabsf(ce + 4.25f) < 0.01f) || (fabsf(ce - 4.25f) < 0.01f)) && (cn > 6.0f) && (cn < 14.0f);
+    const bool ends = ((fabsf(cn - 6.25f) < 0.01f) || (fabsf(cn - 13.75f) < 0.01f)) && (fabsf(ce) < 4.3f);
+    return side || ends;
+}
+
+/* one horizontal lidar scan at the vehicle altitude, as in Gazebo: 360
+ * beams, 15 m */
+static void box_scan(const fc_estimator_state_t *st, float top)
+{
+    static float r[360];
+    const float alt = -st->pos_ned[2];
+    for (int k = 0; k < 360; k++) {
+        const float b = (float)k * 6.2831853f / 360.0f;
+        r[k] = INFINITY;
+        for (float d = 0.1f; d < 15.0f; d += 0.1f) {
+            if (box_occ(st->pos_ned[0] + d * cosf(b), st->pos_ned[1] + d * sinf(b), alt, top)) {
+                r[k] = d;
+                break;
+            }
+        }
+    }
+    FC_Planner_AddScan(r, 360, 0.0f, 6.2831853f / 360.0f, 15.0f, st->pos_ned[0], st->pos_ned[1], 0.0f);
+}
+
+/* fly the box mission (goal (10, 0) at 5 m) with lidar and perfect tracking in
+ * 3D; returns the last avoid status */
+static float box_alt_min;
+
+static uint32_t box_fly(float top, float t_max, fc_avoid_t *av, fc_mission_t *m, fc_estimator_state_t *st,
+                        float *alt_max, float *t_out, bool *hit)
+{
+    fc_mission_config_t cfg;
+    fc_position_setpoint_t sp;
+    const float dt = 0.02f;
+    FC_Mission_ConfigDefault(&cfg);
+    cfg.cruise_speed = 3.0f;
+    memset(st, 0, sizeof(*st));
+    st->pos_valid = 1U;
+    st->pos_ned[2] = -5.0f;
+    FC_Planner_Init(0.0f, 0.0f, 1.5f);
+    FC_Avoid_Init(av, 15.0f);
+    FC_Mission_Init(m);
+    assert(FC_Mission_Append(m, FC_MISSION_NAV_WAYPOINT, 0, 0, 0, NAN, 10.0f, 0.0f, 5.0f));
+    assert(FC_Mission_Start(m, st));
+    uint32_t s = FC_AVOID_OK;
+    float t = 0.0f;
+    *alt_max = 5.0f;
+    *hit = false;
+    box_alt_min = 5.0f;
+    uint32_t step = 0U;
+    while (FC_Mission_Active(m) && (t < t_max)) {
+        if ((step++ % 5U) == 0U) {
+            box_scan(st, top);                      /* 10 Hz */
+        }
+        s = FC_Avoid_Update(av, m, st, dt);
+        if (s == FC_AVOID_BLOCKED) {
+            break;
+        }
+        assert(FC_Mission_Update(&cfg, m, st, dt, &sp));
+        if (!FC_Mission_Active(m)) {
+            break;                                  /* done: on the last point */
+        }
+        FC_Avoid_Repulse(av, st, &sp, dt);          /* as in flight, after the navigator */
+        st->vel_ned[0] = (sp.position_ned[0] - st->pos_ned[0]) / dt;
+        st->vel_ned[1] = (sp.position_ned[1] - st->pos_ned[1]) / dt;
+        st->pos_ned[0] = sp.position_ned[0];
+        st->pos_ned[1] = sp.position_ned[1];
+        st->pos_ned[2] = sp.position_ned[2];
+        *alt_max = fmaxf(*alt_max, -st->pos_ned[2]);
+        box_alt_min = fminf(box_alt_min, -st->pos_ned[2]);
+        /* the frame (0.35 m) never touches a wall cell */
+        for (int k = 0; k < 8; k++) {
+            const float b = (float)k * 0.785398f;
+            if (box_occ(st->pos_ned[0] + 0.35f * cosf(b), st->pos_ned[1] + 0.35f * sinf(b), -st->pos_ned[2], top)) {
+                *hit = true;
+            }
+        }
+        t += dt;
+    }
+    *t_out = t;
+    return s;
+}
+
+/* a goal inside a closed box with walls of unlimited height: no planner has a
+ * route at any level. The vehicle explores to the closest reachable point
+ * (outside the south wall), tries every flight level there, and only then
+ * holds and asks the GCS */
 static void test_avoid_mpc_no_route_blocks(void)
+{
+    fc_avoid_t av;
+    fc_mission_t m;
+    fc_estimator_state_t st;
+    float alt_max;
+    float t;
+    bool hit;
+    box_bottom = 0.0f;
+    const uint32_t s = box_fly(INFINITY, 400.0f, &av, &m, &st, &alt_max, &t, &hit);
+    assert(s == FC_AVOID_BLOCKED);
+    assert(!hit);
+    assert(av.explores >= 1U);
+    assert(av.mpc_plans == 0U);
+    /* levels from 5 m: 8, 2, 11, 14, 17, 20, 23, 26 (-1 is below ALT_MIN) */
+    assert(av.level_probes == 8U);
+    assert(av.level_rejects == 0U);                 /* walls everywhere: nothing ends */
+    assert(NEAR(alt_max, 26.0f, 0.1f));
+    /* it held outside the box, next to it: the closest it can get */
+    const bool outside = (st.pos_ned[0] < 6.0f) || (st.pos_ned[0] > 14.0f) || (fabsf(st.pos_ned[1]) > 4.5f);
+    const float d_goal = hypotf(st.pos_ned[0] - 10.0f, st.pos_ned[1]);
+    assert(outside && (d_goal < 7.0f));
+    printf("test_avoid_mpc_no_route_blocks: explored %u time(s), %u levels tried (up to %.1f m), held at (%.1f, %.1f) %.1f m from the goal after %.0f s OK\n",
+           av.explores, av.level_probes, alt_max, st.pos_ned[0], st.pos_ned[1], d_goal, t);
+}
+
+/* the same box with 7 m walls: a dead end at 5 m. Climbing to 8 m the lidar
+ * sees the wall up to 7 m and then through it: the top is within the band
+ * (6.5-8 m), too little height, so 8 m is left at once. At 2 m the box is
+ * closed; at 11 m the way over is open: the vehicle flies it to above the goal
+ * and goes straight down in */
+static void test_avoid_level_over_dead_end(void)
+{
+    fc_avoid_t av;
+    fc_mission_t m;
+    fc_estimator_state_t st;
+    float alt_max;
+    float t;
+    bool hit;
+    box_bottom = 0.0f;
+    const uint32_t s = box_fly(7.0f, 300.0f, &av, &m, &st, &alt_max, &t, &hit);
+    assert(s != FC_AVOID_BLOCKED);
+    assert(!FC_Mission_Active(&m));                 /* mission flown to its end */
+    assert(!hit);
+    assert(hypotf(st.pos_ned[0] - 10.0f, st.pos_ned[1]) < 0.8f);
+    assert(NEAR(-st.pos_ned[2], 5.0f, 0.3f));       /* down on the goal, inside the box */
+    assert(av.level_probes == 3U);                  /* 8 m (rejected), 2 m, 11 m */
+    assert(av.level_rejects == 1U);
+    assert(NEAR(alt_max, 11.0f, 0.1f));
+    printf("test_avoid_level_over_dead_end: %u levels tried (%u rejected: wall top in the band), over at %.1f m, on the goal at %.1f m after %.0f s OK\n",
+           av.level_probes, av.level_rejects, alt_max, -st.pos_ned[2], t);
+}
+
+/* the box walls hang from 4 m up (no way over): dead end at 5 m and at 8 m;
+ * descending to 2 m the band (2-3.5 m) is clear, so there is 2 m of height
+ * under the walls - the vehicle flies under them, to below the goal, and
+ * climbs back to 5 m on it */
+static void test_avoid_level_under_dead_end(void)
+{
+    fc_avoid_t av;
+    fc_mission_t m;
+    fc_estimator_state_t st;
+    float alt_max;
+    float t;
+    bool hit;
+    box_bottom = 4.0f;
+    const uint32_t s = box_fly(INFINITY, 300.0f, &av, &m, &st, &alt_max, &t, &hit);
+    assert(s != FC_AVOID_BLOCKED);
+    assert(!FC_Mission_Active(&m));
+    assert(!hit);
+    assert(hypotf(st.pos_ned[0] - 10.0f, st.pos_ned[1]) < 0.8f);
+    assert(NEAR(-st.pos_ned[2], 5.0f, 0.3f));
+    assert(av.level_probes == 2U);                  /* 8 m, then 2 m */
+    assert(av.level_rejects == 0U);
+    assert(NEAR(box_alt_min, 2.0f, 0.1f));
+    printf("test_avoid_level_under_dead_end: %u levels tried, under the 4 m walls at %.1f m, on the goal at %.1f m after %.0f s OK\n",
+           av.level_probes, box_alt_min, -st.pos_ned[2], t);
+}
+
+/* walls hanging from 3 m: at 2 m only 1 m of height is left, and descending
+ * the lidar sees the wall bottom inside the band (2-3.5 m) - the level is
+ * rejected, not flown under. No other level has a way: hold and ask */
+static void test_avoid_level_under_too_low_blocks(void)
+{
+    fc_avoid_t av;
+    fc_mission_t m;
+    fc_estimator_state_t st;
+    float alt_max;
+    float t;
+    bool hit;
+    box_bottom = 3.0f;
+    const uint32_t s = box_fly(INFINITY, 400.0f, &av, &m, &st, &alt_max, &t, &hit);
+    assert(s == FC_AVOID_BLOCKED);
+    assert(!hit);
+    assert(av.level_rejects == 1U);                 /* 2 m: the wall bottom is in the band */
+    assert(av.level_probes == 8U);
+    const bool outside = (st.pos_ned[0] < 6.0f) || (st.pos_ned[0] > 14.0f) || (fabsf(st.pos_ned[1]) > 4.5f);
+    assert(outside);
+    printf("test_avoid_level_under_too_low_blocks: 2 m rejected (1 m under the walls), %u levels tried, held after %.0f s OK\n",
+           av.level_probes, t);
+    box_bottom = 0.0f;
+}
+
+static float wrap_pi_test(float a)
+{
+    while (a > 3.14159265f) a -= 2.0f * 3.14159265f;
+    while (a < -3.14159265f) a += 2.0f * 3.14159265f;
+    return a;
+}
+
+/* lidar ray-cast against axis-aligned boxes {n0, e0, n1, e1} */
+static float slam_cast(const float (*bx)[4], int nb, float n, float e, float a, float max_r)
+{
+    float best = max_r;
+    const float dn = cosf(a), de = sinf(a);
+    for (int k = 0; k < nb; k++) {
+        float t0 = 0.0f, t1 = best;
+        const float lo[2] = { bx[k][0], bx[k][1] }, hi[2] = { bx[k][2], bx[k][3] };
+        const float o[2] = { n, e }, d[2] = { dn, de };
+        bool ok = true;
+        for (int i = 0; (i < 2) && ok; i++) {
+            if (fabsf(d[i]) < 1e-6f) {
+                ok = (o[i] >= lo[i]) && (o[i] <= hi[i]);
+            } else {
+                float ta = (lo[i] - o[i]) / d[i], tb = (hi[i] - o[i]) / d[i];
+                if (ta > tb) { const float tmp = ta; ta = tb; tb = tmp; }
+                t0 = fmaxf(t0, ta); t1 = fminf(t1, tb);
+                ok = t0 <= t1;
+            }
+        }
+        if (ok && (t0 > 0.0f) && (t0 < best)) {
+            best = t0;
+        }
+    }
+    return best;
+}
+
+/* Lidar SLAM: a 40 x 30 m yard with buildings, a loop at 2.5 m/s (2.5 m/s^2)
+ * with the heading always turning; the estimator's heading drifts 2 deg/min.
+ * Along the north side the walls in range are all parallel to the motion (no
+ * information along it): the prior keeps the match on the prediction. The
+ * SLAM position must stay within 0.3 m of the truth (cells are 0.2 m). */
+static void test_slam_tracks_loop(void)
+{
+    static const float bx[][4] = {
+        { -20.0f, -15.5f, 20.0f, -15.0f }, { -20.0f, 15.0f, 20.0f, 15.5f },     /* yard walls */
+        { -20.5f, -15.0f, -20.0f, 15.0f }, { 20.0f, -15.0f, 20.5f, 15.0f },
+        { 5.0f, 3.0f, 9.0f, 7.0f }, { -10.0f, -8.0f, -6.0f, -2.0f },            /* buildings */
+        { 10.0f, -10.0f, 14.0f, -6.0f }, { -4.0f, 8.0f, -1.0f, 11.0f },
+    };
+    const int nb = (int)(sizeof(bx) / sizeof(bx[0]));
+    static const float wp[][2] = { { 0, 0 }, { 14, 0 }, { 14, 13 }, { -12, 13 }, { -12, -12 }, { 4, -12 }, { 0, 0 } };
+    fc_slam_t sl;
+    float ranges[360];
+    FC_Slam_Init(&sl, 0.0f, 0.0f, 0.0f);
+    float n = 0.0f, e = 0.0f, yaw = 0.0f, vel[2] = { 0.0f, 0.0f };
+    const float dt = 0.02f;
+    float t = 0.0f, scan_t = 0.0f, err_max = 0.0f, err_end = 0.0f;
+    for (int w = 1; w < (int)(sizeof(wp) / sizeof(wp[0])); w++) {
+        for (;;) {
+            const float dn = wp[w][0] - n, de = wp[w][1] - e, d = hypotf(dn, de);
+            if (d < 0.3f) break;
+            /* the vehicle accelerates at most 2.5 m/s^2 (corners are rounded) */
+            const float vs = fminf(2.5f, sqrtf(2.0f * 2.5f * d));
+            float an = (dn / d * vs - vel[0]) / dt, ae = (de / d * vs - vel[1]) / dt;
+            const float am = hypotf(an, ae);
+            if (am > 2.5f) { an *= 2.5f / am; ae *= 2.5f / am; }
+            vel[0] += an * dt; vel[1] += ae * dt;
+            n += vel[0] * dt;
+            e += vel[1] * dt;
+            yaw = wrap_pi_test(yaw + 0.3f * dt);           /* keeps turning */
+            t += dt;
+            FC_Slam_Propagate(&sl, NULL, dt);
+            if (t >= scan_t) {
+                scan_t = t + 0.1f;
+                for (int k = 0; k < 360; k++) {
+                    const float r = slam_cast(bx, nb, n, e, yaw + (float)k * 0.0174533f, 15.0f);
+                    ranges[k] = (r < 15.0f) ? r : -1.0f;
+                }
+                const float yaw_est = yaw + 0.035f * t / 60.0f;   /* heading drift */
+                FC_Slam_AddScan(&sl, ranges, 360U, 0.0f, 0.0174533f, 15.0f, yaw_est, 0.0f, 0.0f);
+            }
+            if (t > 1.0f) {
+                err_max = fmaxf(err_max, hypotf(sl.pn - n, sl.pe - e));
+            }
+            assert(FC_Slam_Valid(&sl));
+        }
+    }
+    err_end = hypotf(sl.pn - n, sl.pe - e);
+    printf("test_slam_tracks_loop: %.0f s loop, %u scans (%u matched), error max %.2f m, at the end %.2f m OK\n",
+           t, sl.scans, sl.matched, err_max, err_end);
+    assert(err_max < 0.3f);                     /* map cells 0.2 m */
+    assert(err_end < 0.25f);
+    assert(sl.matched > sl.scans * 9U / 10U);
+}
+
+/* Gazebo regression: a 1 m waypoint inside a 10 m tall building. The flight
+ * level escape went over it and came straight down onto the goal: the drone
+ * sat on the roof (the horizontal lidar cannot see under it). With the
+ * downward range it stops 1 m above the roof, and after 3 s the leg is
+ * blocked (hold, ask the GCS). Landing on the ground is not limited. */
+static void test_avoid_floor_over_roof(void)
 {
     fc_mission_config_t cfg;
     fc_mission_t m;
@@ -2241,46 +2592,173 @@ static void test_avoid_mpc_no_route_blocks(void)
     fc_position_setpoint_t sp;
     fc_avoid_t av;
     const float dt = 0.02f;
+    const float roof = 10.0f;
+    FC_Mission_ConfigDefault(&cfg);
+    memset(&st, 0, sizeof(st));
+    st.pos_valid = 1U;
+    st.pos_ned[0] = 15.0f;
+    st.pos_ned[2] = -11.5f;
+    FC_Planner_Init(0.0f, 0.0f, 1.5f);
+    FC_Avoid_Init(&av, 15.0f);
+    FC_Mission_Init(&m);
+    assert(FC_Mission_Append(&m, FC_MISSION_NAV_WAYPOINT, 0, 0, 0, NAN, 15.0f, 0.0f, 1.0f));
+    assert(FC_Mission_Start(&m, &st));
+    uint32_t s = FC_AVOID_OK;
+    float alt_min = 1e9f;
+    float t = 0.0f;
+    for (; (t < 30.0f) && (s != FC_AVOID_BLOCKED); t += dt) {
+        s = FC_Avoid_Update(&av, &m, &st, dt);
+        assert(FC_Mission_Update(&cfg, &m, &st, dt, &sp));
+        FC_Avoid_ConstrainDown(&av, &st, &sp, -st.pos_ned[2] - roof, dt);
+        st.pos_ned[2] += fmaxf(fminf(sp.position_ned[2] - st.pos_ned[2], 0.02f), -0.02f);
+        alt_min = fminf(alt_min, -st.pos_ned[2]);
+    }
+    assert(s == FC_AVOID_BLOCKED);
+    assert(alt_min > roof + FC_AVOID_ROOF_CLEAR_M - 0.05f);
+    /* over the ground the floor does not apply: it can land */
+    memset(&sp, 0, sizeof(sp));
+    st.pos_ned[2] = -1.0f;
+    sp.position_ned[2] = 0.0f;
+    sp.velocity_ned[2] = 0.5f;
+    FC_Avoid_ConstrainDown(&av, &st, &sp, 1.0f, dt);
+    assert((sp.position_ned[2] == 0.0f) && (sp.velocity_ned[2] == 0.5f) && isnan(av.floor_alt));
+    printf("test_avoid_floor_over_roof: lowest %.2f m over a %.0f m roof, blocked after %.1f s, ground landing free OK\n",
+           alt_min, roof, t);
+}
+
+/* Gazebo regression: a TAKEOFF item with a horizontal target moved sideways
+ * from the ground (3 m/s at 0.1-0.7 m, under the lidar) into a building. Now
+ * the horizontal reference stays until the takeoff altitude is reached. */
+static void test_mission_takeoff_vertical_first(void)
+{
+    fc_mission_config_t cfg;
+    fc_mission_t m;
+    fc_estimator_state_t st;
+    fc_position_setpoint_t sp;
+    const float dt = 0.02f;
     FC_Mission_ConfigDefault(&cfg);
     cfg.cruise_speed = 3.0f;
     memset(&st, 0, sizeof(st));
     st.pos_valid = 1U;
-    st.pos_ned[2] = -5.0f;
-    FC_Planner_Init(0.0f, 0.0f, 1.5f);
-    for (float u = 6.25f; u <= 14.0f; u += 0.5f) {
-        mark_cell(u, -4.25f);
-        mark_cell(u, 4.25f);
-    }
-    for (float u = -4.25f; u <= 4.3f; u += 0.5f) {
-        mark_cell(6.25f, u);
-        mark_cell(13.75f, u);
-    }
-    FC_Avoid_Init(&av, 15.0f);
     FC_Mission_Init(&m);
+    assert(FC_Mission_Append(&m, FC_MISSION_NAV_TAKEOFF, 0, 0, 0, NAN, 10.0f, 0.0f, 5.0f));
     assert(FC_Mission_Append(&m, FC_MISSION_NAV_WAYPOINT, 0, 0, 0, NAN, 10.0f, 0.0f, 5.0f));
     assert(FC_Mission_Start(&m, &st));
-    uint32_t s = FC_AVOID_OK;
-    float t = 0.0f;
-    while ((s != FC_AVOID_BLOCKED) && (t < 60.0f)) {
-        s = FC_Avoid_Update(&av, &m, &st, dt);
-        if (s == FC_AVOID_BLOCKED) {
-            break;
-        }
+    float moved_low = 0.0f;
+    bool moved = false;
+    for (float t = 0.0f; (t < 40.0f) && FC_Mission_Active(&m); t += dt) {
         assert(FC_Mission_Update(&cfg, &m, &st, dt, &sp));
-        st.vel_ned[0] = (sp.position_ned[0] - st.pos_ned[0]) / dt;
-        st.vel_ned[1] = (sp.position_ned[1] - st.pos_ned[1]) / dt;
+        if (!FC_Mission_Active(&m)) {
+            break;                                  /* done (the last setpoint parks) */
+        }
         st.pos_ned[0] = sp.position_ned[0];
         st.pos_ned[1] = sp.position_ned[1];
-        t += dt;
+        st.pos_ned[2] = sp.position_ned[2];
+        if (-st.pos_ned[2] < 5.0f - cfg.alt_accept - 0.05f) {
+            moved_low = fmaxf(moved_low, hypotf(st.pos_ned[0], st.pos_ned[1]));
+        } else if (st.pos_ned[0] > 9.0f) {
+            moved = true;
+        }
     }
-    assert(s == FC_AVOID_BLOCKED);
-    assert(av.explores >= 1U);
-    assert(av.mpc_plans == 0U);
-    /* it held just outside the south wall (N 6.25), the closest it can get */
-    assert((st.pos_ned[0] > 3.0f) && (st.pos_ned[0] < 5.0f));
-    assert(fabsf(st.pos_ned[1]) < 1.0f);
-    printf("test_avoid_mpc_no_route_blocks: explored %u time(s), held at (%.1f, %.1f) %.1f m from the goal OK\n",
-           av.explores, st.pos_ned[0], st.pos_ned[1], hypotf(st.pos_ned[0] - 10.0f, st.pos_ned[1]));
+    assert(moved_low < 0.01f);                      /* straight up first ... */
+    assert(moved);                                  /* ... then across */
+    printf("test_mission_takeoff_vertical_first: sideways %.3f m below %.2f m, then flown across OK\n",
+           moved_low, 5.0f - cfg.alt_accept);
+}
+
+/* Gazebo regression: a Go here 47 m north flew at 3 m/s into a building face
+ * at N 42 m: the map was fixed at +-40 m around the takeoff point, the face
+ * was outside it, so nothing saw it. The map now follows the vehicle: what
+ * was seen stays in place, and the wall ahead is in the map and stops it. */
+static void test_planner_rolling_map_stops_beyond_40m(void)
+{
+    fc_avoid_t av;
+    fc_estimator_state_t st;
+    fc_position_setpoint_t sp;
+    const float dt = 0.02f;
+    FC_Planner_Init(0.0f, 0.0f, 1.5f);
+    mark_cell(5.25f, 0.25f);                        /* seen near home */
+    mark_cell(-25.25f, 0.25f);                      /* behind, will leave the map */
+    FC_Avoid_Init(&av, 15.0f);
+    memset(&st, 0, sizeof(st));
+    st.pos_valid = 1U;
+    st.pos_ned[0] = 27.0f;
+    st.pos_ned[2] = -2.4f;
+    assert(FC_Planner_Recenter(st.pos_ned[0], st.pos_ned[1]));
+    assert(FC_Planner_Distance(5.25f, 0.25f, NULL, NULL) < 0.3f);       /* kept in place */
+    assert(FC_Planner_Distance(-25.25f, 0.25f, NULL, NULL) > 5.0f);     /* dropped */
+    for (float e = -7.25f; e <= 7.3f; e += 0.5f) {
+        mark_cell(42.25f, e);                       /* building face N 42 m */
+    }
+    float v = 0.0f, min_d = 1e9f;
+    for (float t = 0.0f; t < 15.0f; t += dt) {
+        memset(&sp, 0, sizeof(sp));
+        sp.position_ned[0] = st.pos_ned[0] + 1.0f;  /* Go here 47.7 m: ref runs ahead at 3 m/s */
+        sp.velocity_ned[0] = 3.0f;
+        sp.position_ned[2] = -2.4f;
+        FC_Avoid_Constrain(&av, &st, &sp, 0.95f);
+        float c = 0.95f * (sp.position_ned[0] - st.pos_ned[0]) + sp.velocity_ned[0];
+        c = fminf(c, 4.0f);
+        v += fmaxf(fminf((c - v) / 0.15f, 3.0f), -3.0f) * dt;
+        st.pos_ned[0] += v * dt;
+        st.vel_ned[0] = v;
+        min_d = fminf(min_d, 42.0f - st.pos_ned[0]);
+    }
+    assert(min_d > 0.55f);
+    printf("test_planner_rolling_map_stops_beyond_40m: map follows the vehicle, stopped %.2f m before the face at N 42 m OK\n", min_d);
+}
+
+/* Collision prevention: the setpoint is 10 m beyond a wall (as after a guard
+ * recovery, when the vehicle rushed back at 7-10 m/s). The position controller
+ * would command up to 12 m/s; FC_Avoid_Constrain limits the speed along the
+ * motion so it stops before the wall, with the frame clear of it. */
+static void test_avoid_constrain_stops_before_wall(void)
+{
+    fc_avoid_t av;
+    fc_estimator_state_t st;
+    fc_position_setpoint_t sp;
+    const float dt = 0.02f;
+    const float kp = 0.95f;
+    FC_Planner_Init(0.0f, 0.0f, 1.5f);
+    for (float e = -10.25f; e <= 10.3f; e += 0.5f) {
+        mark_cell(15.25f, e);                       /* wall face N 15.0 */
+    }
+    FC_Avoid_Init(&av, 15.0f);
+    memset(&st, 0, sizeof(st));
+    st.pos_valid = 1U;
+    st.pos_ned[2] = -5.0f;
+    float v[2] = { 0.0f, 0.0f };
+    float min_d = 1e9f;
+    float vmax = 0.0f;
+    for (float t = 0.0f; t < 20.0f; t += dt) {
+        memset(&sp, 0, sizeof(sp));
+        sp.position_ned[0] = 25.0f;                 /* behind the wall */
+        sp.position_ned[1] = 1.0f;
+        sp.position_ned[2] = -5.0f;
+        FC_Avoid_Constrain(&av, &st, &sp, kp);
+        /* position controller (12 m/s cap) + vehicle (3 m/s^2, 0.15 s lag) */
+        float c[2];
+        for (int i = 0; i < 2; i++) {
+            c[i] = kp * (sp.position_ned[i] - st.pos_ned[i]) + sp.velocity_ned[i];
+        }
+        const float cv = hypotf(c[0], c[1]);
+        if (cv > 12.0f) { c[0] *= 12.0f / cv; c[1] *= 12.0f / cv; }
+        float a[2] = { (c[0] - v[0]) / 0.15f, (c[1] - v[1]) / 0.15f };
+        const float an = hypotf(a[0], a[1]);
+        if (an > 3.0f) { a[0] *= 3.0f / an; a[1] *= 3.0f / an; }
+        for (int i = 0; i < 2; i++) {
+            v[i] += a[i] * dt;
+            st.pos_ned[i] += v[i] * dt;
+            st.vel_ned[i] = v[i];
+        }
+        vmax = fmaxf(vmax, hypotf(v[0], v[1]));
+        min_d = fminf(min_d, 15.0f - st.pos_ned[0]);
+    }
+    assert(min_d > 0.35f + 0.2f);                   /* frame 0.35 m + margin */
+    assert(hypotf(v[0], v[1]) < 0.1f);              /* stopped */
+    assert(av.cp_limited > 0U);
+    printf("test_avoid_constrain_stops_before_wall: peak %.1f m/s, stopped %.2f m from the wall face OK\n",
+           vmax, min_d);
 }
 
 /* a re-plan that turns the route 90 deg at cruise speed: the jerk-limited
@@ -2456,7 +2934,16 @@ int main(void)
     test_mission_detour_corner_rounding();
     test_mission_replan_jerk_bounded();
     test_avoid_mpc_through_gap();
+    test_avoid_constrain_stops_before_wall();
+    test_planner_rolling_map_stops_beyond_40m();
+    test_avoid_floor_over_roof();
+    test_slam_tracks_loop();
+    test_mission_takeoff_vertical_first();
+    test_avoid_rrt_final_approach_settles();
     test_avoid_mpc_no_route_blocks();
+    test_avoid_level_over_dead_end();
+    test_avoid_level_under_dead_end();
+    test_avoid_level_under_too_low_blocks();
     test_avoid_explore_finds_way();
     test_planner_long_way_round();
     test_rrt_two_ways_round();

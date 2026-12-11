@@ -490,6 +490,10 @@ _lib.FC_Mission_Append.argtypes = [ctypes.POINTER(Mission), ctypes.c_uint32,
 _lib.FC_Mission_Append.restype = ctypes.c_bool
 _lib.FC_Mission_Start.argtypes = [ctypes.POINTER(Mission), ctypes.POINTER(EstimatorState)]
 _lib.FC_Mission_Start.restype = ctypes.c_bool
+_lib.FC_Mission_Pause.argtypes = [ctypes.POINTER(Mission), ctypes.c_bool]
+_lib.FC_Mission_Pause.restype = None
+_lib.FC_Mission_RestartLeg.argtypes = [ctypes.POINTER(Mission)]
+_lib.FC_Mission_RestartLeg.restype = None
 _lib.FC_Mission_Active.argtypes = [ctypes.POINTER(Mission)]
 _lib.FC_Mission_Active.restype = ctypes.c_uint32
 _lib.FC_Mission_Index.argtypes = [ctypes.POINTER(Mission)]
@@ -512,6 +516,11 @@ class AvoidState(ctypes.Structure):
         ('push_v_ned', ctypes.c_float * 2), ('explores', ctypes.c_uint32),
         ('rrt', ctypes.c_uint32), ('rrt_plans', ctypes.c_uint32), ('rrt_routes', ctypes.c_uint32),
         ('rrt_clear_m', ctypes.c_float),
+        ('level_probes', ctypes.c_uint32), ('level_rejects', ctypes.c_uint32), ('level_k', ctypes.c_uint32),
+        ('level_base_alt', ctypes.c_float), ('level_alt', ctypes.c_float),
+        ('level_goal_ne', ctypes.c_float * 2), ('map_alt', ctypes.c_float), ('map_pending', ctypes.c_uint32),
+        ('cp_limited', ctypes.c_uint32), ('cp_v_allow', ctypes.c_float),
+        ('floor_alt', ctypes.c_float), ('floor_hold_s', ctypes.c_float),
     ]
 
 
@@ -537,17 +546,57 @@ _lib.FC_Avoid_Decision.restype = ctypes.c_bool
 _lib.FC_Avoid_Repulse.argtypes = [ctypes.POINTER(AvoidState), ctypes.POINTER(EstimatorState),
                                   ctypes.POINTER(PositionSetpoint), ctypes.c_float]
 _lib.FC_Avoid_Repulse.restype = None
+_lib.FC_Avoid_Constrain.argtypes = [ctypes.POINTER(AvoidState), ctypes.POINTER(EstimatorState),
+                                    ctypes.POINTER(PositionSetpoint), ctypes.c_float]
+_lib.FC_Avoid_Constrain.restype = None
+_lib.FC_Avoid_ConstrainDown.argtypes = [ctypes.POINTER(AvoidState), ctypes.POINTER(EstimatorState),
+                                        ctypes.POINTER(PositionSetpoint), ctypes.c_float, ctypes.c_float]
+_lib.FC_Avoid_ConstrainDown.restype = None
+
+
+class SlamState(ctypes.Structure):
+    _fields_ = [(k, ctypes.c_float) for k in ('n', 'e', 'yaw', 'pn', 'pe', 'vn', 've', 'yaw_est_prev',
+                                               'since_match_s', 'since_scan_s', 'score', 'jump_m')] + \
+               [(k, ctypes.c_uint32) for k in ('scans', 'matched', 'rejected', 'inited')]
+
+
+_lib.FC_Slam_Init.argtypes = [ctypes.POINTER(SlamState), ctypes.c_float, ctypes.c_float, ctypes.c_float]
+_lib.FC_Slam_Init.restype = None
+_lib.FC_Slam_Propagate.argtypes = [ctypes.POINTER(SlamState), ctypes.POINTER(ctypes.c_float), ctypes.c_float]
+_lib.FC_Slam_AccelNed.argtypes = [ctypes.c_float, ctypes.c_float, ctypes.c_float,
+                                  ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_float)]
+_lib.FC_Slam_AccelNed.restype = None
+_lib.FC_Slam_Propagate.restype = None
+_lib.FC_Slam_AddScan.argtypes = [ctypes.POINTER(SlamState), ctypes.POINTER(ctypes.c_float), ctypes.c_uint32,
+                                 ctypes.c_float, ctypes.c_float, ctypes.c_float,
+                                 ctypes.c_float, ctypes.c_float, ctypes.c_float]
+_lib.FC_Slam_AddScan.restype = ctypes.c_bool
+_lib.FC_Slam_Valid.argtypes = [ctypes.POINTER(SlamState)]
+_lib.FC_Slam_Valid.restype = ctypes.c_bool
+_lib.FC_Slam_Occupied.argtypes = [ctypes.POINTER(ctypes.c_float), ctypes.c_uint32]
+_lib.FC_Slam_Occupied.restype = ctypes.c_uint32
+SLAM_VIZ_MAX = 8000
 
 # Obstacle avoidance in the SIL: lidar (lidar_sim.py: Gazebo gpu_lidar or ray-cast) -> onboard map
 AVOID = os.environ.get('GZ_AVOID', '1') == '1'
 LIDAR = None
+RANGE_DOWN = None
+# Lidar SLAM (fc_slam.c): GZ_SLAM=1 -> the estimator gets north/east and the
+# horizontal velocity from scan matching instead of the Gazebo pose (no GPS);
+# altitude still comes from the pose (barometer). The error against the
+# Gazebo pose is printed and logged ('slam' events) to judge it.
+SLAM_ON = os.environ.get('GZ_SLAM', '0') == '1'
+SLAM_LIDAR = None
+SLAM_BEAMS = 360
+SLAM_RESET = [True]       # (re)start the map on the pad
+SLAM_FEED = os.environ.get('GZ_SLAM_FEED', '1') == '1'   # 0: SLAM runs alongside, not used
+SLAM_REC = open(os.environ['GZ_SLAM_REC'], 'w') if os.environ.get('GZ_SLAM_REC') else None
 LIDAR_BEAMS = 72
 LIDAR_RANGE = float(os.environ.get('GZ_LIDAR_RANGE', '15.0'))
 AVOID_INFLATE = float(os.environ.get('GZ_AVOID_INFLATE', '1.5'))
 QGC_ROUTE_MIN_S = 1.0
-MAP_LEVEL_M = 1.0   # new flight level -> fresh map (a low wall does not block a high leg)
 if AVOID:
-    from lidar_sim import GzLidar, LidarSim
+    from lidar_sim import GzLidar, GzRange, LidarSim
     from viz_markers import MarkerViz
 VIZ = None          # avoidance drawn in the Gazebo GUI (GZ_VIZ=0 to turn off)
 DECISION_NAME = {1: 'bay tiep', 2: 'ha canh tai cho', 3: 've diem dau chang', 4: 've Home'}
@@ -878,6 +927,7 @@ def teleport_to_takeoff(reason, est_cfg, state):
     time.sleep(0.2)
     set_pose(HOME_X, HOME_Y, HOME_Z)
     time.sleep(TELEPORT_HALT)
+    SLAM_RESET[0] = True              # a new map from the pad
     # restart estimator calibration so attitude re-fuses from the level pose
     _lib.FC_Estimator_Init(ctypes.byref(est_cfg), ctypes.byref(state))
     # restore base gains + re-snapshot, and clear the land detector hysteresis
@@ -889,7 +939,7 @@ def teleport_to_takeoff(reason, est_cfg, state):
 
 
 def main():
-    global HOME_X, HOME_Y, HOME_Z, LIDAR, VIZ
+    global HOME_X, HOME_Y, HOME_Z, LIDAR, VIZ, SLAM_LIDAR
     if os.environ.get('GZ_TELEPORT', '0') == '1':
         set_pose(0.0, 0.0, STAR)  # optional: spawn at STAR altitude
     else:
@@ -913,6 +963,20 @@ def main():
     _lib.FC_Estimator_Init(ctypes.byref(est_cfg2), ctypes.byref(state))
     state.pos_valid = 1
     est_ready = False
+    slam = SlamState()
+    slam_buf = (ctypes.c_float * SLAM_BEAMS)()
+    slam_acc = (ctypes.c_float * 2)()
+    slam_occ = (ctypes.c_float * (2 * SLAM_VIZ_MAX))()
+    slam_path, true_path = [], []
+    slam_viz_next = 0.0
+    slam_scan_next = 0.0
+    slam_log_next = 0.0
+    slam_was_valid = True
+    if SLAM_ON:
+        from lidar_sim import GzLidar as _GzLidar
+        SLAM_LIDAR = _GzLidar(beams=SLAM_BEAMS, max_range=LIDAR_RANGE)
+        print('-> SLAM lidar: dinh vi N/E bang scan matching (khong dung vi tri Gazebo)'
+              if SLAM_LIDAR.wait(3.0) else '-> SLAM: KHONG co lidar, dung vi tri Gazebo', flush=True)
     guard_mode = _GUARD_NORMAL
 
     # --- firmware navigator (fc_mission.c) ---------------------------------
@@ -959,6 +1023,12 @@ def main():
             else:
                 LIDAR = LidarSim(max_range=LIDAR_RANGE)
                 print('-> lidar: ray-cast tren hinh hoc world (model khong co lidar)', flush=True)
+        RANGE_DOWN = GzRange()
+        time.sleep(1.0)
+        if RANGE_DOWN.stamp > 0.0:          # publishing (no return on the ground: too close)
+            print('-> cam bien khoang cach huong xuong: /x500/range_down', flush=True)
+        else:
+            print('-> KHONG co cam bien huong xuong (model cu): khong thay mai nha duoi bung', flush=True)
     scan_next = 0.0
     snap_next = 0.0
     viz_next = 0.0
@@ -969,6 +1039,7 @@ def main():
     map_alt = None           # the 2-D obstacle map is valid for one flight level
     last_revision = 0
     _explores_seen = 0
+    _levels_seen = 0
     qgc_route = None          # re-planned route not yet sent to QGC
     qgc_route_t = 0.0
     last_avoid = AVOID_OK
@@ -983,6 +1054,7 @@ def main():
     mission_started = False
     guided = False           # flying a QGC Takeoff / Hold, not a mission
     repositioning = False    # flying to a QGC "Go here" target, Hold on arrival
+    user_paused = False      # QGC Pause / Hold: navigator paused, Mission resumes it
     qgc_plan = []            # last mission uploaded by QGC
     prev_idx = 0
     t_at_tgt = None
@@ -1123,6 +1195,8 @@ def main():
                         'rrt': int(avoid.rrt) if AVOID else 0,
                         'rrt_plans': int(avoid.rrt_plans) if AVOID else 0,
                         'rrt_routes': int(avoid.rrt_routes) if AVOID else 0,
+                        'level_probes': int(avoid.level_probes) if AVOID else 0,
+                        'level_alt': float(avoid.level_alt) if AVOID else float('nan'),
                         'clearance': float(avoid.clearance_m) if AVOID else -1.0,
                         'push': math.hypot(avoid.push_ned[0], avoid.push_ned[1]) if AVOID else 0.0,
                         'occupied': int(_lib.FC_Planner_OccupiedCount()) if AVOID else 0,
@@ -1181,6 +1255,21 @@ def main():
                     mission_started, guided, t_start = True, True, now
                     log_event(now, 'qgc_takeoff', 'alt=%.1f N=%.2f E=%.2f' % (takeoff_alt, n0, e0))
                     print(f'-> QGC Takeoff: len {takeoff_alt:.1f} m roi giu vi tri (Hold)', flush=True)
+                # QGC "Pause" / Hold mode (PX4 AUTO.LOITER): stop where it is.
+                # The navigator is paused, not replaced, so Mission resumes the
+                # leg it was on; the avoidance does not run meanwhile (it would
+                # take the pause for a stop that needs a GCS decision)
+                if QGC_LINK.pause_request() and mission_started and launched:
+                    # hold where it is (PX4 brakes to a stop), not at the
+                    # navigator's reference, which may be behind or ahead
+                    mission.ref_x = state.pos_ned[0]
+                    mission.ref_y = state.pos_ned[1]
+                    mission.ref_v = 0.0
+                    _lib.FC_Mission_Pause(ctypes.byref(mission), True)
+                    guided, repositioning, user_paused = True, False, True
+                    log_event(now, 'qgc_pause', 'N=%.2f E=%.2f alt=%.1f' % (
+                        state.pos_ned[0], state.pos_ned[1], -state.pos_ned[2]))
+                    print('-> QGC Pause/Hold: dung tai cho (Mission de bay tiep)', flush=True)
                 # QGC "Go here" (DO_REPOSITION): fly there through the avoidance
                 # planner, then Hold, like PX4
                 target = QGC_LINK.reposition_request()
@@ -1192,7 +1281,7 @@ def main():
                     load_navigator(mission, mission_items)
                     mission.items[0].flags = FC_MISSION_ITEM_PAUSE_AFTER   # Hold at the target
                     _lib.FC_Mission_Start(ctypes.byref(mission), ctypes.byref(state))
-                    guided, repositioning = False, True
+                    guided, repositioning, user_paused = False, True, False
                     prev_idx = -1
                     last_revision = int(mission.revision)
                     log_event(now, 'qgc_goto', 'N=%.2f E=%.2f alt=%.1f' % (tn, te, talt))
@@ -1205,13 +1294,21 @@ def main():
                     hold_plan = {2: [(MAV_CMD_NAV_LAND, 0.0, 0.0, 0.0, float('nan'), st['x'], -st['y'], 0.0)],
                                  4: [(MAV_CMD_NAV_RETURN_TO_LAUNCH,) + (0.0,) * 7,
                                      (MAV_CMD_NAV_LAND,) + (0.0,) * 7]}.get(choice)
-                    if hold_plan is None and qgc_plan and QGC_LINK.take_start_request():
+                    if hold_plan is None and user_paused and QGC_LINK.take_start_request():
+                        # Mission after a Pause: carry on with the leg it was on
+                        _lib.FC_Mission_Pause(ctypes.byref(mission), False)
+                        _lib.FC_Mission_RestartLeg(ctypes.byref(mission))
+                        guided = user_paused = False
+                        prev_idx = -1
+                        log_event(now, 'qgc_resume', 'item %d' % int(mission.index))
+                        print('-> QGC Mission: bay tiep sau Pause', flush=True)
+                    elif hold_plan is None and qgc_plan and QGC_LINK.take_start_request():
                         hold_plan = qgc_plan              # Start Mission from Hold
                     if hold_plan is not None:
                         mission_items = hold_plan
                         load_navigator(mission, mission_items)
                         _lib.FC_Mission_Start(ctypes.byref(mission), ctypes.byref(state))
-                        guided = False
+                        guided = user_paused = False
                         prev_idx = -1
                         last_revision = int(mission.revision)
                         log_event(now, 'qgc_from_hold', '%d items' % len(mission_items))
@@ -1246,9 +1343,10 @@ def main():
             if AVOID and mission_started and launched and not guided:
                 if now >= scan_next and z > 0.8:
                     scan_next = now + 0.1
-                    if map_alt is None or abs(z - map_alt) > MAP_LEVEL_M:
-                        _lib.FC_Planner_Init(ctypes.c_float(0.0), ctypes.c_float(0.0),
-                                             ctypes.c_float(AVOID_INFLATE))
+                    # the firmware (fc_avoid) clears the map for a new flight
+                    # level itself (band FC_AVOID_MAP_BAND_M, held cells on
+                    # the way into a level); here only: scanning has started
+                    if map_alt is None:
                         map_alt = z
                     yaw_enu = math.atan2(2 * (st['qw'] * st['qz'] + st['qx'] * st['qy']),
                                          1 - 2 * (st['qy'] ** 2 + st['qz'] ** 2))
@@ -1300,8 +1398,12 @@ def main():
                         it[5], it[6], it[7], it[3]) for it in items_c)
                     algo = (('MPC clear=%.2f' % avoid.mpc_clear_m) if avoid.mpc else
                             ('RRT* %d-routes margin=%.1f' % (avoid.rrt_routes, avoid.rrt_clear_m)) if avoid.rrt else
+                            ('level %.1f m #%d%s' % (avoid.level_alt, avoid.level_probes,
+                                                     (' (%d rejected)' % avoid.level_rejects) if avoid.level_rejects else ''))
+                            if avoid.level_probes > _levels_seen else
                             ('explore #%d' % avoid.explores) if avoid.explores > _explores_seen else 'HybridA*')
                     _explores_seen = int(avoid.explores)
+                    _levels_seen = int(avoid.level_probes)
                     print(f'-> QUY DAO MOI [{algo}] (rev {last_revision}, lenh hien tai #{cur}): {desc}', flush=True)
                     log_event(now, 'replan', 'algo=%s cur=%d | %s' % (algo.replace(' ', '_'), cur, desc))
                     qgc_route = items_c
@@ -1410,6 +1512,63 @@ def main():
             # (Gazebo +z up = NED -z) and converted to NED for the position loop.
             pos_in = (ctypes.c_float * 3)(st['x'], -st['y'], -z)
             vel_in = (ctypes.c_float * 3)(vx, -vy, -vz)
+            if SLAM_ON and SLAM_LIDAR is not None and SLAM_LIDAR.latest is not None:
+                if SLAM_RESET[0] and est_ready:
+                    # the map frame: here (the pad) and the estimator's north
+                    _lib.FC_Slam_Init(ctypes.byref(slam), ctypes.c_float(st['x']), ctypes.c_float(-st['y']),
+                                      ctypes.c_float(state.yaw_rad))
+                    SLAM_RESET[0] = False
+                if slam.inited:
+                    _lib.FC_Slam_AccelNed(ctypes.c_float(state.roll_rad), ctypes.c_float(state.pitch_rad),
+                                          ctypes.c_float(state.yaw_rad), sample.accel_mps2, slam_acc)
+                    _lib.FC_Slam_Propagate(ctypes.byref(slam), slam_acc, ctypes.c_float(dt))
+                    if SLAM_REC is not None:
+                        SLAM_REC.write('A %.4f %.4f %.4f %.4f %.4f\n' % (now, slam_acc[0], slam_acc[1], vx, -vy))
+                    if now >= slam_scan_next:
+                        # from the pad on: the map starts where the drone
+                        # stands, and the slide of the takeoff kick is seen
+                        # (scanning from 0.4 m missed a 3 m slide). The ground
+                        # filter takes the lidar's height (0.30 m above the base)
+                        slam_scan_next = now + 0.1
+                        for k, rv in enumerate(SLAM_LIDAR.scan(st['x'], st['y'], z + 0.30, 0.0,
+                                                               state.roll_rad, state.pitch_rad)):
+                            slam_buf[k] = rv
+                        if SLAM_REC is not None:
+                            # replay data: time, Gazebo pose (NED), estimator attitude, ranges
+                            yaw_true = math.atan2(2 * (st['qw'] * st['qz'] + st['qx'] * st['qy']),
+                                                  1 - 2 * (st['qy'] ** 2 + st['qz'] ** 2))
+                            SLAM_REC.write(' '.join('%.4f' % v for v in
+                                           [now, st['x'], -st['y'], z, -yaw_true, state.yaw_rad,
+                                            state.roll_rad, state.pitch_rad] + list(slam_buf)) + '\n')
+                        _lib.FC_Slam_AddScan(ctypes.byref(slam), slam_buf, SLAM_BEAMS, ctypes.c_float(0.0),
+                                             ctypes.c_float(2 * math.pi / SLAM_BEAMS), ctypes.c_float(LIDAR_RANGE),
+                                             ctypes.c_float(state.yaw_rad), ctypes.c_float(state.roll_rad),
+                                             ctypes.c_float(state.pitch_rad))
+                    # no GPS: north/east and their velocity from the lidar
+                    if SLAM_FEED:
+                        pos_in[0], pos_in[1] = slam.pn, slam.pe
+                        vel_in[0], vel_in[1] = slam.vn, slam.ve
+                    valid = bool(_lib.FC_Slam_Valid(ctypes.byref(slam)))
+                    if valid != slam_was_valid:
+                        print('[SLAM] ' + ('dinh vi lai duoc' if valid else 'MAT DINH VI (khong khop duoc lidar)'),
+                              flush=True)
+                        log_event(now, 'slam_' + ('ok' if valid else 'lost'), '')
+                        slam_was_valid = valid
+                    if VIZ is not None and z > 0.4:
+                        if not slam_path or math.hypot(slam.pn - slam_path[-1][0], slam.pe - slam_path[-1][1]) > 0.2:
+                            slam_path.append((slam.pn, slam.pe, -z))
+                            true_path.append((st['x'], -st['y'], -z))
+                            del slam_path[:-3000], true_path[:-3000]
+                        if now >= slam_viz_next:
+                            slam_viz_next = now + 1.0
+                            k = _lib.FC_Slam_Occupied(slam_occ, SLAM_VIZ_MAX)
+                            VIZ.slam([(slam_occ[2 * i], slam_occ[2 * i + 1]) for i in range(k)], z,
+                                     slam_path, true_path)
+                    if now >= slam_log_next:
+                        slam_log_next = now + 1.0
+                        err = math.hypot(slam.pn - st['x'], slam.pe + st['y'])
+                        log_event(now, 'slam', 'err=%.3f score=%.2f matched=%d rejected=%d'
+                                  % (err, slam.score, slam.matched, slam.rejected))
             _lib.FC_Estimator_FeedPosition(ctypes.byref(state), pos_in, vel_in)
 
             # --- position loop --------------------------------------------------
@@ -1490,7 +1649,19 @@ def main():
                             route.append((it[5], it[6], -(it[7] if it[7] > 0.5 else alt_now)))
                     VIZ.route(route)
                     k = int(_lib.FC_Planner_GetOccupied(occ_buf, VIZ_MAX_CELLS))
-                    VIZ.obstacles([(occ_buf[2 * i], occ_buf[2 * i + 1]) for i in range(k)], map_alt)
+                    VIZ.obstacles([(occ_buf[2 * i], occ_buf[2 * i + 1]) for i in range(k)],
+                                  alt_now if math.isnan(avoid.map_alt) else float(avoid.map_alt))
+            if AVOID and launched and mission_started:
+                # last layer, every mode: never faster than it can stop before
+                # a mapped obstacle; creep while too low for the lidar
+                _lib.FC_Avoid_Constrain(ctypes.byref(avoid), ctypes.byref(state), ctypes.byref(sp),
+                                        ctypes.c_float(pos_cfg.gain_pos[0]))
+                # and never down onto a roof (the ground itself is allowed: landing)
+                _lib.FC_Avoid_ConstrainDown(ctypes.byref(avoid), ctypes.byref(state), ctypes.byref(sp),
+                                            ctypes.c_float(RANGE_DOWN.read()), ctypes.c_float(dt))
+            # never much faster than the mission speed, whatever the position
+            # error (a far setpoint after a disturbance made 7-10 m/s rushes)
+            pos_cfg.lim_vel_h = msn_cfg.cruise_speed + 1.0
             ok = _lib.FC_Position_Update(ctypes.byref(pos_cfg), ctypes.byref(state),
                                          ctypes.byref(sp), ctypes.c_float(dt), ctypes.byref(out))
             if not ok or not out.valid:

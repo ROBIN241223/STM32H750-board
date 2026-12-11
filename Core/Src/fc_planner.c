@@ -18,6 +18,10 @@ static uint8_t occ[CELLS];          /* evidence per cell */
 static uint8_t infl[CELLS];         /* number of occupied cells within the inflation disc */
 static uint8_t dist_dm[CELLS];     /* distance to the nearest occupied cell, 0.1 m (chamfer) */
 static bool dist_dirty = true;
+static uint8_t held[(CELLS + 7) / 8]; /* cells seen while holding: rays through them do not clear them */
+static bool hold_mode;
+static uint8_t held_passed[(CELLS + 7) / 8]; /* held cells a ray has passed through */
+static uint32_t held_passes;        /* number of those cells since the last Clear */
 static uint16_t h2d[CELLS];         /* grid distance to the goal (10 per cell), Dijkstra */
 static uint16_t closed_hdg[CELLS];  /* Hybrid A*: one closed bit per heading bin */
 static uint32_t heap[CELLS];        /* (key << 16) | index, min-heap (shared by both searches) */
@@ -75,6 +79,10 @@ static void set_evidence(int i, int j, int delta)
 void FC_Planner_Init(float center_n, float center_e, float inflate_m)
 {
     memset(occ, 0, sizeof(occ));
+    memset(held, 0, sizeof(held));
+    memset(held_passed, 0, sizeof(held_passed));
+    held_passes = 0U;
+    hold_mode = false;
     memset(infl, 0, sizeof(infl));
     occupied_cells = 0U;
     dist_dirty = true;
@@ -83,6 +91,27 @@ void FC_Planner_Init(float center_n, float center_e, float inflate_m)
     infl_r = (int)ceilf(inflate_m / FC_PLANNER_RES_M);
     if (infl_r < 1) { infl_r = 1; }
     if (infl_r > INFL_MAX_R) { infl_r = INFL_MAX_R; }
+}
+
+void FC_Planner_Clear(void)
+{
+    memset(occ, 0, sizeof(occ));
+    memset(held, 0, sizeof(held));
+    memset(held_passed, 0, sizeof(held_passed));
+    held_passes = 0U;
+    memset(infl, 0, sizeof(infl));
+    occupied_cells = 0U;
+    dist_dirty = true;
+}
+
+void FC_Planner_SetHold(bool on)
+{
+    hold_mode = on;
+}
+
+uint32_t FC_Planner_HeldPasses(void)
+{
+    return held_passes;
 }
 
 float FC_Planner_GetInflation(void)
@@ -107,6 +136,52 @@ void FC_Planner_SetInflation(float inflate_m)
             }
         }
     }
+}
+
+/* Rolling map: the grid follows the vehicle (whole cells, so what was seen
+ * stays where it is in the world); cells that leave the grid are forgotten.
+ * A fixed grid around the takeoff point made walls beyond 40 m invisible: a
+ * Go here 47 m north flew at 3 m/s into a building at N 42 m (Gazebo). */
+bool FC_Planner_Recenter(float n, float e)
+{
+    const float cn = origin_n + 0.5f * (float)N * FC_PLANNER_RES_M;
+    const float ce = origin_e + 0.5f * (float)N * FC_PLANNER_RES_M;
+    if ((fabsf(n - cn) < FC_PLANNER_RECENTER_M) && (fabsf(e - ce) < FC_PLANNER_RECENTER_M)) {
+        return false;
+    }
+    const int di = (int)lroundf((n - cn) / FC_PLANNER_RES_M);
+    const int dj = (int)lroundf((e - ce) / FC_PLANNER_RES_M);
+    /* new cell (i, j) = old cell (i + di, j + dj); walk so no source is overwritten first */
+    const int i0 = (di >= 0) ? 0 : (N - 1), i1 = (di >= 0) ? N : -1, si = (di >= 0) ? 1 : -1;
+    const int j0 = (dj >= 0) ? 0 : (N - 1), j1 = (dj >= 0) ? N : -1, sj = (dj >= 0) ? 1 : -1;
+    for (int i = i0; i != i1; i += si) {
+        for (int j = j0; j != j1; j += sj) {
+            const int a = i + di, b = j + dj;
+            const bool in = (a >= 0) && (a < N) && (b >= 0) && (b < N);
+            const int dst = i * N + j;
+            const int src = a * N + b;
+            occ[dst] = in ? occ[src] : 0U;
+            const uint8_t hb = (uint8_t)(1U << (dst & 7));
+            const bool h = in && ((held[src >> 3] >> (src & 7)) & 1U);
+            const bool hp = in && ((held_passed[src >> 3] >> (src & 7)) & 1U);
+            held[dst >> 3] = h ? (uint8_t)(held[dst >> 3] | hb) : (uint8_t)(held[dst >> 3] & (uint8_t)~hb);
+            held_passed[dst >> 3] = hp ? (uint8_t)(held_passed[dst >> 3] | hb) : (uint8_t)(held_passed[dst >> 3] & (uint8_t)~hb);
+        }
+    }
+    origin_n += (float)di * FC_PLANNER_RES_M;
+    origin_e += (float)dj * FC_PLANNER_RES_M;
+    memset(infl, 0, sizeof(infl));
+    occupied_cells = 0U;
+    for (int i = 0; i < N; i++) {
+        for (int j = 0; j < N; j++) {
+            if (occ[i * N + j] >= OCC_THR) {
+                inflate(i, j, +1);
+                occupied_cells++;
+            }
+        }
+    }
+    dist_dirty = true;
+    return true;
 }
 
 uint32_t FC_Planner_OccupiedCount(void)
@@ -160,13 +235,28 @@ void FC_Planner_AddScan(const float *ranges, uint32_t count, float angle0_rad,
             last_i = i;
             last_j = j;
             if ((i == hi) && (j == hj)) { continue; }
-            if (occ[i * N + j] > 0U) { set_evidence(i, j, -1); }
+            const uint32_t c = (uint32_t)(i * N + j);
+            if (occ[c] > 0U) {
+                const uint8_t bit = (uint8_t)(1U << (c & 7U));
+                if ((held[c >> 3] & bit) != 0U) {
+                    if ((held_passed[c >> 3] & bit) == 0U) {
+                        held_passed[c >> 3] |= bit;
+                        held_passes++;      /* seen in the band, not here: it ends in between */
+                    }
+                } else {
+                    set_evidence(i, j, -1);
+                }
+            }
         }
         if (hit) {
             int i;
             int j;
             if (cell_of(pos_n + cn * r, pos_e + ce * r, &i, &j)) {
                 set_evidence(i, j, (int)OCC_HIT);
+                const uint32_t c = (uint32_t)(i * N + j);
+                if (hold_mode && (occ[c] >= OCC_THR)) {
+                    held[c >> 3] |= (uint8_t)(1U << (c & 7U));
+                }
             }
         }
     }

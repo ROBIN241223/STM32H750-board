@@ -58,6 +58,32 @@
       <child>lidar_link</child>
     </joint>
 
+    <!-- downward rangefinder (PX4 distance sensor): roofs and boxes under the
+         vehicle, which the horizontal lidar cannot see -->
+    <link name="range_down_link">
+      <pose>0 0 -0.08 0 1.5707963 0</pose>
+      <inertial><mass>0.01</mass>
+        <inertia><ixx>1e-7</ixx><iyy>1e-7</iyy><izz>1e-7</izz><ixy>0</ixy><ixz>0</ixz><iyz>0</iyz></inertia>
+      </inertial>
+      <sensor name="range_down" type="gpu_lidar">
+        <topic>/x500/range_down</topic>
+        <update_rate>20</update_rate>
+        <always_on>true</always_on>
+        <lidar>
+          <scan>
+            <horizontal><samples>1</samples><resolution>1</resolution><min_angle>0</min_angle><max_angle>0</max_angle></horizontal>
+            <vertical><samples>1</samples><min_angle>0</min_angle><max_angle>0</max_angle></vertical>
+          </scan>
+          <range><min>0.05</min><max>30.0</max><resolution>0.01</resolution></range>
+          <noise><type>gaussian</type><mean>0.0</mean><stddev>0.01</stddev></noise>
+        </lidar>
+      </sensor>
+    </link>
+    <joint name="range_down_joint" type="fixed">
+      <parent>base_link</parent>
+      <child>range_down_link</child>
+    </joint>
+
     <link name="camera_link">
       <pose>0.15 0 0.05 0 0.1745 0</pose>
       <inertial><mass>0.03</mass>

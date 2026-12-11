@@ -135,6 +135,25 @@ class GzLidar:
         pass
 
 
+class GzRange:
+    """The x500_nav downward rangefinder (one gpu_lidar beam): metres to what
+    is under the vehicle along the body z axis, NaN when stale or no return."""
+
+    def __init__(self, topic='/x500/range_down'):
+        self.value = math.nan
+        self.stamp = 0.0
+        self.node = importlib.import_module('gz.transport').Node()
+        self.node.subscribe(_laser_pb.LaserScan, topic, self._on_scan)
+
+    def _on_scan(self, msg):
+        r = msg.ranges[0] if len(msg.ranges) else math.inf
+        self.value = r if msg.range_min <= r < msg.range_max else math.nan
+        self.stamp = time.monotonic()
+
+    def read(self):
+        return self.value if time.monotonic() - self.stamp < 0.5 else math.nan
+
+
 class LidarSim:
     def __init__(self, world='quadcopter_world', beams=72, max_range=15.0,
                  noise=0.02, refresh_s=1.0):

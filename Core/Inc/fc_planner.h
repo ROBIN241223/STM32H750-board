@@ -25,7 +25,8 @@
 #include <stdint.h>
 
 #define FC_PLANNER_N        160      /* cells per side */
-#define FC_PLANNER_RES_M    0.5f     /* cell size (m): map covers +-40 m */
+#define FC_PLANNER_RES_M    0.5f     /* cell size (m): map covers +-40 m around its centre */
+#define FC_PLANNER_RECENTER_M 10.0f  /* the map follows the vehicle beyond this from its centre */
 #define FC_PLANNER_MAX_PTS  20       /* waypoints returned by one plan */
 #define FC_PLANNER_TURN_R_M 2.5f     /* minimum turn radius of the planned path */
 #define FC_PLANNER_HA_NODES 6144     /* Hybrid A* search budget (nodes) */
@@ -37,6 +38,25 @@ extern "C" {
 /* Clear the map; (center_n, center_e) becomes the map centre. inflate_m is the
  * clearance kept from every obstacle (vehicle radius + margin). */
 void FC_Planner_Init(float center_n, float center_e, float inflate_m);
+
+/* Clear the map only (centre and margin kept): a new flight level, where the
+ * obstacles seen at the old one may not be there. */
+void FC_Planner_Clear(void);
+
+/* Rolling map: when (n, e) is FC_PLANNER_RECENTER_M or more from the map
+ * centre, shift the map so it is centred there again (what was seen is kept,
+ * cells leaving the grid are dropped). Returns true when it shifted. */
+bool FC_Planner_Recenter(float n, float e);
+
+/* While on, cells that become occupied are held: rays passing through them
+ * later (from another altitude, where the obstacle is not) do not clear them.
+ * Held until the next Clear/Init. Used while flying through the altitude band
+ * of a new flight level, so what was seen just above/below it stays mapped. */
+void FC_Planner_SetHold(bool on);
+/* held cells a ray has passed through since the last Clear: an obstacle seen
+ * in the band that is not there at the current altitude (its top or bottom is
+ * in between) */
+uint32_t FC_Planner_HeldPasses(void);
 
 /* Insert one scan. ranges[i] is the distance (m) along body bearing
  * angle0 + i*step (rad, clockwise from the nose, FRD); a value <= 0 or

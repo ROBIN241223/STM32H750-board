@@ -62,10 +62,22 @@ bash /home/duc/Documents/STM32H750-board/gazebo_sim/run_gazebo_gui.sh
 For a temporary workstation-only connection, run the helper after Gazebo is open:
 
 ```bash
-bash /home/duc/Documents/STM32H750-board/gazebo_sim/run_qgc_sitl.sh
+bash /home/duc/Documents/STM32H750-board/gazebo_sim/run_qgc_sitl.sh          # position from Gazebo (GPS)
+bash /home/duc/Documents/STM32H750-board/gazebo_sim/run_qgc_sitl.sh --slam   # position from lidar SLAM
+bash /home/duc/Documents/STM32H750-board/gazebo_sim/run_qgc_sitl.sh --stop   # stop a controller left running
 ```
 
-It sends a simulated MAVLink vehicle to QGC's local UDP port 14550. Upload a mission
+Only one controller may drive a Gazebo; the script names the PID and terminal of one
+that is still running. With `--slam` the estimator gets north/east and the horizontal
+velocity from `fc_slam.c` (lidar scan matching + accelerometer, see below) instead of
+the Gazebo pose; the Gazebo GUI shows the SLAM map (blue dots), the SLAM track
+(magenta) and the true track (white), and the flight log has a `slam` event every
+second with the error against the Gazebo pose.
+
+It sends a simulated MAVLink vehicle to QGC's local UDP port 14550. QGC's **Pause** button (DO_REPOSITION
+with no position) and the **Hold** flight mode stop the drone where it is (the C navigator
+is paused, the avoidance waits); selecting **Mission** carries on with the leg it was on.
+Land, RTL and Go here also work from the pause. Upload a mission
 using `GLOBAL_RELATIVE_ALT`; supported NAV items are takeoff, waypoint, loiter
 turns/time, RTL and land (up to 32 items). Arm and start the mission from QGC. The
 same C mission navigator and controller run against Gazebo; no Pi or STM32 is used.
@@ -101,7 +113,10 @@ still targets the old `quadcopter` topic names — see "Known issue" at the end 
 Enabled by default (`GZ_AVOID=0` turns it off). The pipeline runs in the C firmware sources
 (`fc_planner.c`, `fc_avoid.c`, `fc_mission.c`), called each control step:
 
-1. **Map**: lidar returns (15 m range) mark cells of a 160 x 160 grid at 0.5 m. A cell needs
+1. **Map**: lidar returns (15 m range) mark cells of a 160 x 160 grid at 0.5 m (80 x 80 m). The
+   grid rolls with the drone: 10 m from its centre it is re-centred on the drone, keeping
+   what was seen (a fixed grid around home hid walls beyond 40 m, and a Go here 47 m north
+   flew into one). A cell needs A cell needs
    two hits to count as occupied, so single noisy returns are ignored. Occupied cells are
    inflated by a 1.5 m safety margin (`GZ_AVOID_INFLATE`).
 2. **Route search**: Hybrid A* over position and 16 headings with a 2.5 m turn radius, so
@@ -121,19 +136,60 @@ Enabled by default (`GZ_AVOID=0` turns it off). The pipeline runs in the C firmw
    hard clearance of 0.85 m to mapped cell centres (frame 0.35 + half cell 0.25 + 0.25 m),
    and a grid cost-to-go to the goal. It is re-solved every second (receding horizon). The
    grid search is tried again on every re-solve. Within 2 m of the goal the vehicle flies
-   straight in. If the MPC has no safe trajectory that gets closer, the drone holds and QGC
-   is asked as before. The console `avoid` command shows which planner is active.
-6. **When nothing reaches the goal**, in order:
+   straight in. If the MPC has no safe trajectory that gets closer, RRT* is tried next.
+   The console `avoid` command shows which planner is active.
+6. **RRT* fallback** (`fc_rrt.c`): whole routes on the continuous distance field, four
+   seeds per call that keep out of corridors already found, so different ways round are
+   returned; the shortest is flown (margin 1.5 m, then 1.0 m). Within 2 m of the goal the
+   vehicle flies straight in, as with the MPC.
+   Fallback order: **Hybrid A\* > MPC (dynamics) > RRT\* > explore > another flight level >
+   ask QGC**.
+7. **When nothing reaches the goal**, in order:
    - **Longer way round**: if Hybrid A* runs out of its search budget on a long detour, the
      grid distance-to-goal over the whole map is walked downhill instead, then pulled tight
      by the elastic band. For example, a 116 m route round a 60 m U-shaped wall.
    - **Explore**: if no route exists on the map at all, the drone flies to the reachable
      point closest to the goal and stops there for 0.5 s. On the way the lidar sees more,
      and clears stale cells it can see through. Then it re-plans.
-   - Only when no reachable point is at least 1 m closer does it hold and ask QGC.
-7. **Tight-passage speed limit**: below 1.5 m clearance, here or 1.5 s ahead along the
+   - **Another flight level** (dead end): when no reachable point is at least 1 m closer,
+     the drone climbs or descends in place to the next level relative to the first dead
+     end: +3, -3, +6, -6, +9, +12 ... m, within 2-30 m. The lidar scans one horizontal
+     plane, so the firmware rebuilds the map for each level: it is cleared on entering a
+     1.5 m band round the level, and cells seen on the way in are held. Reaching the level,
+     if lidar rays pass through 4 or more held cells, an obstacle seen in the band ends
+     between it and the level (a wall top just below, a beam just above): too little
+     height, the next level is tried at once. Otherwise the route is planned at the new
+     level to a point above the mission point, then the drone goes straight down/up onto
+     it. So it flies over a dead end, or under hanging obstacles when there is more than
+     1.5 m of height under them.
+   - Only when no level has a way does it hold and ask QGC.
+   - Nothing above or below the drone is sensed: the climb/descent in place assumes open
+     sky above and ground below, and obstacles never seen in the band (beyond lidar range
+     during the climb) get no vertical margin.
+8. **Lidar SLAM** (`--slam` / `GZ_SLAM=1`, `fc_slam.c`): localisation without GPS,
+   Hector-style. Each 360-beam scan is matched to the log-odds map (0.4 m then 0.2 m
+   grid, 80 x 80 m, 200 KB) by Gauss-Newton for north, east and heading, with priors on
+   the prediction and on the magnetometer heading. Between scans the accelerometer,
+   rotated to north/east, predicts the motion; along a street whose walls are all
+   parallel to the motion that prediction carries the estimate. The map takes a scan
+   only after 0.3 m / 0.1 rad of motion and with 80+ points, so a wrong pose does not
+   overwrite it. Scanning starts on the pad. Gazebo (cylinder3): error ~0.3 m, up to
+   1.1 m over open ground with few returns. Without a match for 2 s the position is
+   not valid and the velocity decays to zero.
+   The SLAM map does not roll: beyond 40 m from the takeoff point there is no position.
+9. **Collision prevention** (last layer, every flight mode, `FC_Avoid_Constrain`): the
+   horizontal velocity the position controller is about to command is limited along its
+   direction so the drone can always stop 0.85 m from the mapped obstacles
+   (`v*0.4 s + v^2/(2*1.2 m/s^2)` <= free length, found by sphere tracing the distance
+   field). It does not rely on the planners being right: a far setpoint behind a wall (as
+   after a disturbance) no longer makes the drone rush into it. Below 0.8 m, where the
+   lidar does not scan, it only creeps (0.5 m/s). The horizontal speed limit of the
+   position controller is the mission speed + 1 m/s (was 12 m/s), and a TAKEOFF item
+   climbs straight up to its altitude before moving sideways (it used to move sideways
+   from the ground).
+10. **Tight-passage speed limit**: below 1.5 m clearance, here or 1.5 s ahead along the
    velocity, the route speed is capped at 1.0 m/s until clearance is back above 1.75 m.
-8. **Smooth motion**: detour corners are rounded with a Bezier curve and taken at speed,
+11. **Smooth motion**: detour corners are rounded with a Bezier curve and taken at speed,
    and a jerk-limited tracker (|a| <= acc + 1 m/s^2, jerk <= 8 m/s^3) follows the reference,
    so a re-plan no longer makes the velocity setpoint jump.
 

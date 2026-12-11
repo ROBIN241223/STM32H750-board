@@ -34,6 +34,9 @@
 #define FC_MISSION_ITEM_DETOUR       1U  /* inserted onboard by the avoidance planner */
 #define FC_MISSION_ITEM_PAUSE_AFTER  2U  /* hold and wait for a GCS decision when reached */
 #define FC_MISSION_ITEM_SLOW         4U  /* fly this leg at FC_MISSION_SLOW_SPEED at most */
+#define FC_MISSION_ITEM_LEVEL        8U  /* (with DETOUR) above the next mission point at the
+                                           avoidance flight level: kept by re-plans, which
+                                           route to it, and left straight down/up */
 #define FC_MISSION_SLOW_SPEED        1.0f /* m/s, MPC routes through tight passages */
 
 typedef struct {

@@ -4,6 +4,9 @@
                            pulled tight by the elastic band, mission points)
   push      red line     - the repulsion ("magnet") offset on the setpoint, x3
   obstacles orange dots  - occupied cells of the onboard lidar map
+  slam_map  blue dots    - the SLAM map (GZ_SLAM=1)
+  slam_path magenta line - where the SLAM thinks the drone flew
+  true_path white line   - where it really flew (Gazebo pose)
 
 Gazebo's /marker service is called from a child process: a gz-transport
 request holds the Python GIL while it waits, which would stall the control
@@ -24,6 +27,9 @@ import threading
 GREEN = (0.1, 0.9, 0.2)
 RED = (1.0, 0.1, 0.1)
 ORANGE = (1.0, 0.55, 0.0)
+BLUE = (0.1, 0.45, 1.0)
+MAGENTA = (1.0, 0.1, 0.9)
+WHITE = (0.95, 0.95, 0.95)
 
 
 class MarkerViz:
@@ -48,6 +54,12 @@ class MarkerViz:
 
     def obstacles(self, ne_points, alt):
         self._send('obstacles', 'POINTS', ORANGE, [(n, e, -alt) for n, e in ne_points], 0.25)
+
+    def slam(self, map_ne, alt, slam_path, true_path):
+        self._send('slam_map', 'POINTS', BLUE, [(n, e, -alt) for n, e in map_ne], 0.15)
+        if len(slam_path) > 1:
+            self._send('slam_path', 'LINE_STRIP', MAGENTA, slam_path, 0.08)
+            self._send('true_path', 'LINE_STRIP', WHITE, true_path, 0.05)
 
     def close(self):
         self.proc.terminate()

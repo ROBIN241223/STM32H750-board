@@ -91,6 +91,7 @@ class QgcMavlink:
         self.takeoff_alt = None
         self.snapshot = {}           # live controller state for the console (px4_x500.py)
         self.reposition = None       # QGC "Go here" target
+        self.pause = False           # QGC "Pause" / Hold mode: stop where it is
         self.shell = SimShell(self)
         self.last_obstacle = 0.0
         self.alive = True
@@ -156,6 +157,8 @@ class QgcMavlink:
             self.decision = DECISION_HOME
         elif custom_mode == PX4_CUSTOM_MODE_AUTO_MISSION and self.awaiting_decision:
             self.decision = DECISION_CONTINUE
+        elif custom_mode == PX4_CUSTOM_MODE_AUTO_LOITER:
+            self.pause = True        # Hold selected in the mode menu: stop where it is
 
     def _receive(self):
         mav = self.mavutil.mavlink
@@ -515,6 +518,7 @@ class QgcMavlink:
             # QGC's forced disarm (param2 = 21196) still works
             return mav.MAV_RESULT_DENIED, 'Disarm bi tu choi: drone dang bay, hay Land truoc'
         self.reposition = None
+        self.pause = False
         self.armed = arm
         if not arm:
             self.start_requested = False
@@ -563,7 +567,15 @@ class QgcMavlink:
             relative = False
         with self.lock:
             flying = self.armed and not self.snapshot.get('landed', True)
-            if flying and math.isfinite(lat) and math.isfinite(lon):
+            if flying and not (math.isfinite(lat) and math.isfinite(lon)):
+                # QGC "Pause" (PX4 plugin): DO_REPOSITION with NaN lat/lon =
+                # hold at the current position, switching to AUTO.LOITER
+                self.pause = True
+                self.reposition = None
+                self.custom_mode = PX4_CUSTOM_MODE_AUTO_LOITER
+                self.last_heartbeat = 0.0
+                result = mav.MAV_RESULT_ACCEPTED
+            elif flying and math.isfinite(lat) and math.isfinite(lon):
                 north = math.radians(lat - HOME_LAT) * EARTH_R
                 east = math.radians(lon - HOME_LON) * EARTH_R * math.cos(math.radians(HOME_LAT))
                 alt_rel = (alt if relative else alt - HOME_AMSL) if math.isfinite(alt) else None
@@ -576,9 +588,15 @@ class QgcMavlink:
             else:
                 result = mav.MAV_RESULT_DENIED
         self._send_ack(msg, result)
-        print(f'QGC Go here ({lat:.7f}, {lon:.7f}, alt {alt:.1f}) ACK={result}', flush=True)
+        print(f'QGC {"Pause" if self.pause else "Go here"} ({lat:.7f}, {lon:.7f}, alt {alt:.1f}) ACK={result}', flush=True)
         if result != mav.MAV_RESULT_ACCEPTED:
             self._statustext(mav.MAV_SEVERITY_WARNING, 'Go here: drone phai dang bay')
+
+    def pause_request(self):
+        """Pending QGC Pause / Hold, once."""
+        with self.lock:
+            pause, self.pause = self.pause, False
+            return pause
 
     def reposition_request(self):
         """Pending "Go here" target (north, east, alt or None), once."""
@@ -614,6 +632,7 @@ class QgcMavlink:
                 self._mode_selected(self.custom_mode)
             elif name == 'hold':
                 self.custom_mode = PX4_CUSTOM_MODE_AUTO_LOITER
+                self.pause = self.armed
             else:
                 return 'modes: mission | hold'
             self.last_heartbeat = 0.0

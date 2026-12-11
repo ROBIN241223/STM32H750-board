@@ -591,7 +591,17 @@ static bool update_raw(const fc_mission_config_t *config, fc_mission_t *mission,
         mission->tgt_y = tgt_y;
         float rem;
         corner_t cg;
-        if (mission->blending != 0U) {
+        /* vertical takeoff first, like PX4: the horizontal reference stays
+         * until the takeoff altitude is reached. It used to move from the
+         * ground: a 1 m mission flew sideways at 0.1-0.7 m, under the lidar's
+         * scanning altitude, into a building (Gazebo log 19:34) */
+        const bool climb_first = (it->cmd == FC_MISSION_NAV_TAKEOFF) &&
+                                 (alt_now < (tgt_alt - config->alt_accept));
+        if (climb_first) {
+            mission->ref_v = 0.0f;
+            rem = sqrtf((tgt_x - mission->ref_x) * (tgt_x - mission->ref_x) +
+                        (tgt_y - mission->ref_y) * (tgt_y - mission->ref_y));
+        } else if (mission->blending != 0U) {
             corner_done = blend_step(config, mission, px, py, dt, &vx, &vy);
             corner_leg = true;
             rem = 0.0f;
@@ -623,10 +633,6 @@ static bool update_raw(const fc_mission_config_t *config, fc_mission_t *mission,
                     mission->ref_alt = config->land_alt;
                 }
             }
-        } else if ((it->cmd == FC_MISSION_NAV_TAKEOFF) && (alt_now < 0.5f * tgt_alt)) {
-            /* vertical takeoff first: hold the horizontal reference until airborne */
-            mission->ref_alt = approach_alt(mission->ref_alt, tgt_alt,
-                                            config->climb_rate, config->descend_rate, dt);
         } else {
             mission->ref_alt = approach_alt(mission->ref_alt, tgt_alt,
                                             config->climb_rate, config->descend_rate, dt);

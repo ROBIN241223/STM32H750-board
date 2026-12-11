@@ -12,6 +12,8 @@ re-plans around an obstacle the id changes and the new route is downloaded.
 Test hooks (not QGC features):
   --wall N,E,LEN,THICK,HEIGHT[,YAW_DEG]@SEQ  spawn a wall in Gazebo once
         MISSION_ITEM_REACHED SEQ arrives (an obstacle the plan did not know)
+  --pause SEQ,SECONDS  1 s after MISSION_ITEM_REACHED SEQ press QGC "Pause"
+        (DO_REPOSITION, NaN lat/lon: hold here), SECONDS later select Mission
   --decide C[,C...]  answer the vehicle's "no path" question with
         MAV_CMD_USER_1 (31010) param1 = C (1 continue, 2 land, 3 back, 4 home),
         as the DroneDecision.json action buttons do in QGC
@@ -27,6 +29,7 @@ ap.add_argument('plan')
 ap.add_argument('port', nargs='?', type=int, default=14551)
 ap.add_argument('--wall', action='append', default=[])
 ap.add_argument('--decide', default='')
+ap.add_argument('--pause', default='')
 args = ap.parse_args()
 plan = json.load(open(args.plan))
 port = args.port
@@ -38,7 +41,8 @@ for spec in args.wall:
     walls.append({'n': v[0], 'e': v[1], 'len': v[2], 'thick': v[3], 'h': v[4],
                   'yaw': v[5] if len(v) > 5 else 0.0, 'seq': int(seq)})
 items = plan['mission']['items']
-GZ_ENV = dict(os.environ, GZ_IP='127.0.0.1', GZ_PARTITION='stm32_h750_sim')
+# test walls go to the Gazebo the vehicle flies in (GZ_PARTITION), the GUI one by default
+GZ_ENV = dict(os.environ, GZ_IP='127.0.0.1', GZ_PARTITION=os.environ.get('GZ_PARTITION', 'stm32_h750_sim'))
 GZ_WORLD = '/world/quadcopter_world'
 
 
@@ -163,7 +167,21 @@ last_hb = last_pr = 0
 known_id = None
 decide_at = None
 spawned = set()
+pause_seq, pause_s = ((int(args.pause.split(',')[0]), float(args.pause.split(',')[1]))
+                      if args.pause else (None, 0.0))
+pause_at = resume_at = None
 while True:
+    if pause_at is not None and time.time() >= pause_at:
+        pause_at = None
+        resume_at = time.time() + pause_s
+        nan = float('nan')
+        # what QGC's PX4 plugin sends for Pause
+        print('GCS -> Pause: DO_REPOSITION (192) lat/lon NaN', flush=True)
+        m.mav.command_long_send(1, 1, 192, 0, -1, mav.MAV_DO_REPOSITION_FLAGS_CHANGE_MODE, 0, nan, nan, nan, nan)
+    if resume_at is not None and time.time() >= resume_at:
+        resume_at = None
+        print('GCS -> Mission mode (resume)', flush=True)
+        m.mav.set_mode_send(1, mav.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, (4 << 16) | (4 << 24))
     if time.time() - last_hb > 1:
         hb(); last_hb = time.time()
     msg = m.recv_match(blocking=True, timeout=1)
@@ -186,6 +204,9 @@ while True:
             download('QUY DAO MOI tu drone')
     elif k == 'MISSION_ITEM_REACHED':
         print('MISSION_ITEM_REACHED', msg.seq, flush=True)
+        if pause_seq is not None and msg.seq == pause_seq:
+            pause_seq = None
+            pause_at = time.time() + 1.0
         for kw, w in enumerate(walls):
             if w['seq'] == msg.seq and kw not in spawned:
                 spawned.add(kw)
