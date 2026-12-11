@@ -25,7 +25,7 @@ Teardown
 Should Boot Without Hanging
     [Documentation]           Load ELF and check that CPU starts
     Execute Command           sysbus LoadELF @${SCRIPTS_DIR}/STM32H750.elf
-    Execute Command           cpu VectorTableOffset 0x90000000
+    Execute Command           cpu VectorTableOffset 0x90004000
     Create Terminal Tester    ${UART1}
     Start Emulation
     Wait For Line On Uart     Debug UART Initialized    timeout=5

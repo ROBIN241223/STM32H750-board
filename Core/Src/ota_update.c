@@ -10,6 +10,11 @@
 #include "task.h"
 #include <string.h>
 
+/* Set to 1 once firmware is linked for OTA_ADDR_APP_B (see OTA_CMD_REBOOT). */
+#ifndef OTA_APP_B_LINKED
+#define OTA_APP_B_LINKED 0
+#endif
+
 /* ===========================================================================
  * EXTERNAL HANDLES
  * =========================================================================== */
@@ -427,6 +432,13 @@ void OTA_HandleCommand(ros2_ota_msg_t *msg)
         }
 
         case OTA_CMD_REBOOT: {
+            /* The app is linked for bank A (0x90004000). An image in bank B
+             * would run at the wrong address and crash, so do not switch to
+             * it until there is a build linked for OTA_ADDR_APP_B. */
+            if (OTA_APP_B_LINKED == 0) {
+                ROS2_SendOTAResponse("error_bank_b_not_linked", 0);
+                break;
+            }
             if (!ota_ctx.config.app_b_valid) {
                 ROS2_SendOTAResponse("error_nofirmware", 0);
                 break;

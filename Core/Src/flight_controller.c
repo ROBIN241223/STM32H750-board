@@ -14,6 +14,9 @@
 #include <math.h>
 #include <string.h>
 
+/* In-air companion link loss timeout before the fallback (PX4 COM_OF_LOSS_T). */
+#define FC_LINK_LOSS_AIR_MS 1000U
+
 static imu_port_t primary_imu;
 static imu_port_t secondary_imu;
 static fc_estimator_config_t estimator_config;
@@ -399,8 +402,22 @@ void FC_Task(void *argument)
             continue;
         }
 
-        if (setpoint.armed &&
-            ((xTaskGetTickCount() - setpoint.timestamp_ms) > pdMS_TO_TICKS(100U))) {
+        /* Companion link loss, as PX4 handles offboard loss:
+         * - on the ground: stop the motors after 100 ms (no commands, no spin);
+         * - in the air: keep the last setpoint for FC_LINK_LOSS_AIR_MS
+         *   (PX4 COM_OF_LOSS_T, default 1 s), then fall back to position
+         *   hold (PX4 COM_OBL_RC_ACT = 0, Position mode), or level flight if
+         *   there is no position (PX4 falls back to Stabilized). Missions and
+         *   position setpoints do not need the link (PX4 only fails modes that
+         *   require the offboard signal). Like PX4, the drone does not go back
+         *   to attitude setpoints by itself when the link returns. */
+        TickType_t link_age = xTaskGetTickCount() - setpoint.timestamp_ms;
+        bool on_ground = (health.land_landed != 0U) ||
+            ((estimator_state.pos_valid != 0U) ? (-estimator_state.pos_ned[2] < 0.3f)
+                                               : (setpoint.thrust_norm < 0.15f));
+        bool link_lost = setpoint.armed &&
+            (link_age > pdMS_TO_TICKS(on_ground ? 100U : FC_LINK_LOSS_AIR_MS));
+        if (link_lost && on_ground) {
             health.fault_flags = FC_FAULT_OUTPUT;
             health.estimator_ready = false;
             health.output_valid = false;
@@ -487,6 +504,24 @@ void FC_Task(void *argument)
             if (FC_Mission_Start(&mission, &estimator_state)) {
                 mission_start_requested = false;
             }
+        }
+
+        if (link_lost && !position_mode) {
+            /* Attitude setpoints stopped coming: hold where we are if the
+             * position is known, otherwise level out on the last thrust. */
+            taskENTER_CRITICAL();
+            if (estimator_state.pos_valid != 0U) {
+                memset(&position_setpoint, 0, sizeof(position_setpoint));
+                memcpy(position_setpoint.position_ned, estimator_state.pos_ned,
+                       sizeof(position_setpoint.position_ned));
+                position_setpoint.yaw_ned = estimator_state.yaw_rad;
+                position_mode = true;
+            } else {
+                setpoint.roll_rad = 0.0f;
+                setpoint.pitch_rad = 0.0f;
+                setpoint.yaw_rate_rad_s = 0.0f;
+            }
+            taskEXIT_CRITICAL();
         }
 
         if (FC_Mission_Active(&mission)) {

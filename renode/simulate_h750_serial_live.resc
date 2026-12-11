@@ -3,7 +3,7 @@
 mach create
 machine LoadPlatformDescription @renode/stm32h750_board.repl
 sysbus LoadELF @build-renode/STM32H750.elf
-cpu VectorTableOffset 0x90000000
+cpu VectorTableOffset 0x90004000
 
 showAnalyzer sysbus.usart1
 emulation CreateServerSocketTerminal 5760 "ros2Host" false

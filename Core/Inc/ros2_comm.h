@@ -19,9 +19,9 @@
 
 #define ROS2_UART               huart2
 #define ROS2_BAUDRATE           115200
-#define ROS2_RX_BUFFER_SIZE     512
+#define ROS2_RX_BUFFER_SIZE     1024    /* holds a whole OTA DATA line (~550 chars) */
 #define ROS2_TX_BUFFER_SIZE     1024
-#define ROS2_JSON_MAX_LEN       256
+#define ROS2_JSON_MAX_LEN       640     /* OTA DATA: 256 bytes as hex + JSON keys */
 #define ROS2_MAX_MSG_PER_TICK   4
 
 /* ===========================================================================
@@ -95,7 +95,7 @@ typedef struct {
     uint32_t crc32;         /* expected CRC32 (BEGIN) */
     uint32_t seq;           /* sequence number (DATA) */
     uint8_t data[256];      /* firmware chunk (DATA) */
-    uint8_t data_len;       /* actual data length in chunk */
+    uint16_t data_len;      /* actual data length in chunk (up to 256) */
 } ros2_ota_msg_t;
 
 typedef struct {

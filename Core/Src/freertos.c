@@ -34,7 +34,7 @@
 #define TASK_STACK_MOTOR         (256)
 #define TASK_STACK_FDCAN         (256)
 #define TASK_STACK_SDLOG         (512)
-#define TASK_STACK_ROS2_COMM     (512)
+#define TASK_STACK_ROS2_COMM     (768)   /* 640-byte line buffer on the stack */
 #define TASK_STACK_FLIGHT        (1024)
 
 /* Task priorities */

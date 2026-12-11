@@ -32,7 +32,7 @@ class STM32BootTest(TestCase):
         )
 
         # Set vector table offset for QSPI execution
-        self.machine.cpu.VectorTableOffset = 0x90000000
+        self.machine.cpu.VectorTableOffset = 0x90004000
 
         # Start simulation
         self.machine.Start()

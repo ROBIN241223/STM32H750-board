@@ -3,6 +3,7 @@
  * @brief   Onboard occupancy grid + Hybrid A* planner (see fc_planner.h).
  */
 #include "fc_planner.h"
+#include "fc_mem.h"
 
 #include <math.h>
 #include <string.h>
@@ -23,8 +24,8 @@ static bool hold_mode;
 static uint8_t held_passed[(CELLS + 7) / 8]; /* held cells a ray has passed through */
 static uint32_t held_passes;        /* number of those cells since the last Clear */
 static uint16_t h2d[CELLS];         /* grid distance to the goal (10 per cell), Dijkstra */
-static uint16_t closed_hdg[CELLS];  /* Hybrid A*: one closed bit per heading bin */
-static uint32_t heap[CELLS];        /* (key << 16) | index, min-heap (shared by both searches) */
+FC_RAM_D2 static uint16_t closed_hdg[CELLS];  /* Hybrid A*: one closed bit per heading bin */
+FC_RAM_DTCM static uint32_t heap[CELLS];        /* (key << 16) | index, min-heap (shared by both searches) */
 static uint32_t heap_n;
 static float origin_n;              /* north of cell (0,0) corner */
 static float origin_e;

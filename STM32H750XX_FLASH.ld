@@ -67,7 +67,9 @@ RAM (xrw)      : ORIGIN = 0x24000000, LENGTH = 512K
 RAM_D2 (xrw)      : ORIGIN = 0x30000000, LENGTH = 288K
 RAM_D3 (xrw)      : ORIGIN = 0x38000000, LENGTH = 64K
 ITCMRAM (xrw)      : ORIGIN = 0x00000000, LENGTH = 64K
-FLASH (rx)      : ORIGIN = 0x90000000, LENGTH = 1024K
+/* QSPI app bank A. 0x90000000-0x90003FFF is the OTA config sector
+ * (OTA_ADDR_CONFIG); the bootloader jumps to 0x90004000 (OTA_ADDR_APP_A). */
+FLASH (rx)      : ORIGIN = 0x90004000, LENGTH = 1008K
 }
 
 /* Define output sections */
@@ -185,6 +187,27 @@ SECTIONS
     _ebss = .;         /* define a global symbol at bss end */
     __bss_end__ = _ebss;
   } >RAM
+
+  /* Navigation buffers that do not fit in AXI RAM (fc_mem.h). NOLOAD: the
+   * code clears them before use. D2 SRAM clocks are enabled in main(). */
+  .ram_d2 (NOLOAD) :
+  {
+    . = ALIGN(4);
+    *(.ram_d2)
+    *(.ram_d2*)
+    . = ALIGN(4);
+  } >RAM_D2
+
+  .dtcm_bss (NOLOAD) :
+  {
+    . = ALIGN(4);
+    *(.dtcm_bss)
+    *(.dtcm_bss*)
+    . = ALIGN(4);
+    _edtcm_bss = .;
+  } >DTCMRAM
+  /* the main stack grows down from the top of DTCM: keep room for it */
+  ASSERT(_estack - _edtcm_bss >= 16K, "DTCM: no room left for the main stack")
 
   /* User_heap_stack section, used to check that there is enough RAM left */
   ._user_heap_stack :

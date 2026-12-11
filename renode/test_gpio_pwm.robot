@@ -31,7 +31,7 @@ Create GPIO PWM Machine
     Execute Command             machine LoadPlatformDescriptionFromString "pwm_t2ch4: PWMTester @ timer2 3"
     Execute Command             machine LoadPlatformDescriptionFromString "timer2: { 3 -> pwm_t2ch4@0 }"
     Execute Command             sysbus LoadELF @${PWM_ELF}
-    Execute Command             cpu VectorTableOffset 0x90000000
+    Execute Command             cpu VectorTableOffset 0x90004000
     Create Terminal Tester      sysbus.usart1
 
 Reset PWM Testers

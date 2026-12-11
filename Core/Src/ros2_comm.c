@@ -29,6 +29,7 @@ extern UART_HandleTypeDef huart2;
 static uint8_t rx_buffer[ROS2_RX_BUFFER_SIZE];
 static volatile uint32_t rx_head = 0;
 static volatile uint32_t rx_count = 0;
+static bool rx_skip_line = false;   /* inside a line longer than ROS2_JSON_MAX_LEN */
 
 static ros2_tx_msg_t tx_msg;
 
@@ -182,8 +183,12 @@ static bool parse_message(const char *json, ros2_parsed_msg_t *msg)
             const char *hex = json_find_key(json, "data");
             if (hex && *hex == '"') {
                 hex++;
-                uint8_t i = 0;
-                while (*hex && *hex != '"' && i < 254) {
+                uint32_t i = 0;
+                const char *end = hex;
+                while (*end && *end != '"') end++;
+                size_t nhex = (size_t)(end - hex);
+                if ((nhex % 2U) != 0U || nhex / 2U > sizeof(msg->ota.data)) return false;
+                while (hex < end) {
                     uint8_t hi = 0, lo = 0;
                     if (*hex >= '0' && *hex <= '9') hi = *hex - '0';
                     else if (*hex >= 'a' && *hex <= 'f') hi = *hex - 'a' + 10;
@@ -195,7 +200,7 @@ static bool parse_message(const char *json, ros2_parsed_msg_t *msg)
                     hex++;
                     msg->ota.data[i++] = (hi << 4) | lo;
                 }
-                msg->ota.data_len = i;
+                msg->ota.data_len = (uint16_t)i;
             }
         } else if (strcmp(cmd_str, "verify") == 0) {
             msg->ota.cmd = OTA_CMD_VERIFY;
@@ -283,24 +288,39 @@ uint32_t ROS2_Comm_Process(void)
         uint32_t tail = (rx_head - rx_count + ROS2_RX_BUFFER_SIZE) % ROS2_RX_BUFFER_SIZE;
         uint32_t remaining = rx_count;
 
-        while (remaining > 0 && line_len < ROS2_JSON_MAX_LEN - 1) {
+        while (remaining > 0) {
             uint8_t c = rx_buffer[tail];
             tail = (tail + 1) % ROS2_RX_BUFFER_SIZE;
             remaining--;
 
             if (c == '\n' || c == '\r') {
-                if (line_len > 0) {
+                if (line_len > 0 && !rx_skip_line) {
                     line_complete = true;
                     rx_count -= (line_len + 1);
                     break;
                 }
-                rx_count--;
+                /* end of an empty or over-long line: drop it */
+                rx_count -= (line_len + 1);
+                line_len = 0;
+                rx_skip_line = false;
                 continue;
+            }
+            if (line_len == ROS2_JSON_MAX_LEN - 1) {
+                /* Too long to be a message: throw it away up to its newline
+                 * instead of waiting for it forever (that froze the link). */
+                rx_count -= line_len;
+                line_len = 0;
+                rx_skip_line = true;
             }
             line[line_len++] = c;
         }
 
-        if (!line_complete) break;
+        if (!line_complete) {
+            if (rx_skip_line) {          /* newline not here yet: drop what we have */
+                rx_count -= line_len;
+            }
+            break;
+        }
 
         line[line_len] = '\0';
 

@@ -1,5 +1,6 @@
 /* Lidar SLAM, see fc_slam.h. */
 #include "fc_slam.h"
+#include "fc_mem.h"
 
 #include <math.h>
 #include <stddef.h>
@@ -31,8 +32,8 @@ typedef struct {
     float res;
 } level_t;
 
-static int8_t fine_lo[FC_SLAM_CELLS * FC_SLAM_CELLS];
-static int8_t coarse_lo[(FC_SLAM_CELLS / 2U) * (FC_SLAM_CELLS / 2U)];
+FC_RAM_D2 static int8_t fine_lo[FC_SLAM_CELLS * FC_SLAM_CELLS];
+FC_RAM_D2 static int8_t coarse_lo[(FC_SLAM_CELLS / 2U) * (FC_SLAM_CELLS / 2U)];
 static level_t levels[2] = {
     { coarse_lo, FC_SLAM_CELLS / 2U, 2.0f * FC_SLAM_RES_M },
     { fine_lo, FC_SLAM_CELLS, FC_SLAM_RES_M },

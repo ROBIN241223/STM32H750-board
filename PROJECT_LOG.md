@@ -1862,7 +1862,7 @@ phía trên.
 
 - Unit test C: `ALL TESTS PASSED`; firmware `make` build sạch (fc_planner/fc_avoid chưa
   được gọi trong `flight_controller.c` nên chưa nằm trong ELF; khi tích hợp cần ~260 KB
-  AXI SRAM, vẫn vừa 512 KB).
+  AXI SRAM, vẫn vừa 512 KB — chỉ đúng với planner lúc đó; xem phiên "rà soát ponytail").
 - `square_circle.plan` (TAKEOFF, 2 WP, LOITER 1 vòng r=8 CCW, RTL): BAY DUNG MISSION,
   lệch đường tối đa 1,07 m, |r−R| tối đa 1,13 m, đúng chiều CCW 1 vòng; avoid bật mà
   không sinh replan sai.
@@ -1915,7 +1915,7 @@ phía trên.
   45° có phạt (multicopter làm được); heuristic = max(Euclid, Dijkstra 2D trên bản đồ đã
   phình); analytic expansion cung + thẳng tới đích; đường ra rút gọn thành waypoint lệch
   ≤ 0,3 m khỏi quỹ đạo. API mới `FC_Planner_Plan(n0, e0, yaw0, n1, e1, ...)`.
-  Bộ nhớ tĩnh ~380 KB (trước ~260–330 KB), vẫn phải đặt trong AXI SRAM.
+  Bộ nhớ tĩnh ~380 KB (trước ~260–330 KB). Không vừa AXI SRAM cùng firmware; xem phiên "rà soát ponytail".
 - Khoá "một bộ điều khiển" tính theo `GZ_PARTITION` (chạy thử headless song song với
   Gazebo GUI được). Ctrl-C thoát sạch; tiến trình con lidar thoát êm khi bộ điều khiển tắt.
 - Adapter không còn crash khi nhận `DO_SET_MODE` sai định dạng (trả DENIED).
@@ -2317,8 +2317,8 @@ giữ Gazebo, script báo PID và terminal của nó.
 ### Đã kiểm chứng (Gazebo SIL)
 
 - Unit test C: ALL TESTS PASSED. Firmware `make` build sạch (fc_slam/fc_avoid chưa được gọi
-  trong `flight_controller.c`; `.bss` hiện 153 KB, cộng 200 KB bản đồ SLAM vẫn vừa AXI SRAM
-  512 KB). Test mới:
+  trong `flight_controller.c`). **Sai, đã sửa ở phiên sau:** câu "cộng 200 KB bản đồ SLAM vẫn vừa
+  AXI SRAM 512 KB" bỏ quên planner (413 KB); link thử cả gói thì tràn 281 KB. Test mới:
   - `test_avoid_rrt_final_approach_settles`: hỏng khi gỡ bản sửa, đạt khi có.
   - `test_avoid_level_over_dead_end`: vượt lên ở 11 m, về đích ở 5 m.
   - `test_avoid_level_under_dead_end`: chui dưới ở 2 m.
@@ -2364,3 +2364,50 @@ bash gazebo_sim/run_qgc_sitl.sh                   # bộ điều khiển cho QGC
 bash gazebo_sim/run_qgc_sitl.sh --slam            # ... vị trí từ SLAM lidar
 bash gazebo_sim/run_qgc_sitl.sh --stop            # dừng bộ điều khiển còn sót
 ```
+
+## Nhật ký phiên 11/12/2026 (khuya) — rà soát ponytail + graphify, sửa 4 lỗi firmware
+
+Rà toàn bộ mã của dự án (bỏ `Drivers/`, `Middlewares/`) bằng graphify (bản đồ 1 044 nút, 78 cụm,
+`graphify-out/`) và ponytail-audit. Sửa 4 lỗi "phải sửa":
+
+1. **OTA xoá firmware đang chạy.** App được link ở 0x90000000, trùng sector cấu hình OTA
+   (QSPI 0x0); lệnh OTA BEGIN ghi cấu hình là xoá bảng vector của app. Bootloader lại nhảy tới
+   0x90004000. Sửa: app vẫn chạy từ QSPI (XIP) nhưng link ở 0x90004000, dài 1008 KB
+   (`STM32H750XX_FLASH.ld`); các script Renode đổi `VectorTableOffset`; README ghi lệnh nạp
+   bootloader vào 0x08000000 và app vào QSPI 0x90004000. Bank B chưa có bản link riêng, nên
+   `OTA_CMD_REBOOT` trả `error_bank_b_not_linked` (bật lại bằng `OTA_APP_B_LINKED=1`).
+2. **Một dòng dài làm đứng liên kết ROS2 vĩnh viễn** (`ros2_comm.c`). Dòng > 255 ký tự không
+   bao giờ được bỏ đi; gói OTA DATA (~555 ký tự) luôn gây ra lỗi này. Sửa: dòng quá dài bị bỏ tới
+   ký tự xuống dòng; `ROS2_JSON_MAX_LEN` 640, vòng đệm RX 1024, stack task ROS2 768 từ;
+   `data_len` thành `uint16_t` (256 không vừa `uint8_t`); chuỗi hex lẻ hoặc > 256 byte bị từ chối.
+3. **Mất liên kết 0,1 s là cắt động cơ giữa trời** (`flight_controller.c`). Sửa theo cách PX4 xử lý
+   mất offboard (tham khảo `PX4-Autopilot/src/modules/commander`: `COM_OF_LOSS_T`,
+   `COM_OBL_RC_ACT`, `failsafe.cpp`):
+   - dưới đất (land detector, hoặc thấp hơn 0,3 m, hoặc lực đẩy < 0,15 khi không có vị trí):
+     vẫn dừng động cơ sau 0,1 s;
+   - trên không: giữ setpoint cuối thêm tới 1 s (`FC_LINK_LOSS_AIR_MS`, như `COM_OF_LOSS_T`
+     mặc định 1 s), rồi chuyển sang giữ vị trí hiện tại (như `COM_OBL_RC_ACT` = 0, Position mode);
+     không có vị trí thì bay cân bằng với lực đẩy cuối (PX4 lùi về Stabilized);
+   - mission và lệnh vị trí không phụ thuộc liên kết (PX4 chỉ failsafe các chế độ cần tín hiệu
+     offboard);
+   - liên kết có lại thì drone vẫn giữ vị trí, không tự quay về lệnh attitude (PX4 cũng không tự
+     vào lại offboard).
+   Khác PX4: land detector của PX4 khởi tạo `landed = true`; ở đây `FC_Land_Init` khởi tạo 0 và
+   cờ này chặn động cơ, nên dùng thêm ngưỡng 0,3 m.
+4. **Tránh vật cản + SLAM không vừa RAM.** Đo được 636 KB tĩnh; link firmware kèm cả gói báo
+   tràn RAM 281 KB. Sửa (`fc_mem.h`, mục `.ram_d2`/`.dtcm_bss` trong linker): bản đồ SLAM và
+   `closed_hdg` vào D2 SRAM (251/288 KB), `heap` của planner vào DTCM (100 KB, chừa ≥ 16 KB cho
+   stack, có ASSERT). `main()` bật clock D2 SRAM. AXI còn 452/512 KB khi tích hợp đủ.
+
+**Đã kiểm chứng:** unit test C ALL TESTS PASSED; firmware `make` sạch, bảng vector ở 0x90004000;
+link ép kéo planner/RRT*/MPC/avoid/SLAM vào: thành công (trước sửa: tràn 281 KB); Renode
+`renode/test_sim.py` PASS (app chạy từ QSPI ở địa chỉ mới); bộ tách dòng thử trên PC: dòng rác
+1 400 ký tự bị bỏ, dòng sau vẫn đọc được, dòng OTA 555 ký tự được nhận.
+
+**Chưa kiểm chứng:** chưa nạp board thật (cần external loader W25Q64 để ghi QSPI 0x90004000);
+chưa chạy OTA đầu-cuối; xử lý mất liên kết chỉ được build, chưa có test bay; vùng D2/DTCM
+chưa được dùng thật vì tránh vật cản chưa nối vào `FC_Task`.
+
+**Còn lại từ audit (chưa sửa):** OTA DATA không chặn ghi quá `total_size` (5), không có
+rollback (6), chưa có test C cho bộ đọc ROS2 (7), bộ đếm vòng đệm UART tranh chấp với ngắt (8),
+`debug_example.c` là mã chết (9), CRC32 viết hai lần (10).
