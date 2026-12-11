@@ -2089,3 +2089,21 @@ GZ_WORLD=obstacle_course bash gazebo_sim/run_gazebo.sh -g
 bash gazebo_sim/run_qgc_sitl.sh
 # Trong MAVLink Console của QGC:
 #   mission load square_circle; arm; mode mission
+
+### Bổ sung — bay lặp và mission tới hình trụ (cùng ngày)
+
+- **Bay lặp bản `fac817a`** (headless, partition `nav_test`): 3 chuyến `square_circle` và 2
+  chuyến `straight`. Cả 5 chuyến đều tới đích và hạ cánh (`landed_navigator_parked`), không
+  bị kẹt, không cần bộ chống lật can thiệp, không có traceback.
+  - Khoảng cách tới tòa nhà: `square_circle` 2,02 / 2,03 / 2,17 m; `straight` 1,35 / 1,45 m.
+  - Nghiêng tối đa 13,5–16,6°; jerk RMS 3,14–4,32.
+  - `check_track.py` vẫn báo FAIL ở 4 chuyến. Nguyên nhân: ở các chặng vòng, drone lệch
+    khỏi đường thẳng 1,5–1,8 m, vượt ngưỡng 1,5 m của script. Lệch như vậy là do bo góc
+    và lực đẩy cố ý gây ra; ngưỡng được giữ nguyên, chưa sửa script.
+  - Với `straight`, khoảng cách 1,35–1,45 m tới tòa nhà vẫn còn sát.
+- **`missions/cylinder.plan`**: cất cánh 5 m, tới điểm trên hình trụ (r 0,5 m, cao 1 m) mà
+  người dùng đặt trong GUI ở Gazebo x 31,80 / y 9,83 (N 31,80, E −9,83), đứng 5 s, rồi RTL.
+  - Hình trụ nằm trong khe khoảng 3 m giữa `bldg_city_0` và `bldg_city_1`.
+  - Kiểm tra planner offline (bản đồ dựng từ world): lề 1,5 m không có đường; lề 1,0 m có
+    đường dài 38,3 m. **Chưa bay thử.**
+  - Hình trụ chỉ có trong world đang chạy, chưa lưu vào `obstacle_course.world.sdf`.
