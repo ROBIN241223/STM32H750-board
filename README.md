@@ -227,9 +227,9 @@ All of this has been verified in Gazebo only, not on the real board.
 
 ```bash
 # Using STM32CubeProgrammer CLI
-# Bootloader -> internal flash; app -> QSPI bank A at 0x90004000 (needs the
+# Bootloader (make -f Bootloader/Makefile) -> internal flash; app -> QSPI bank A at 0x90004000 (needs the
 # W25Q64 external loader, -el). 0x90000000-0x90003FFF is the OTA config sector.
-STM32_Programmer_CLI -c port=SWD -w Bootloader/build_boot/STM32H750_BOOT.bin 0x08000000 -v
+STM32_Programmer_CLI -c port=SWD -w build_boot/STM32H750_BOOT.bin 0x08000000 -v
 STM32_Programmer_CLI -c port=SWD -el <W25Q64 loader>.stldr \
   -w build/STM32H750.bin 0x90004000 -v -rst
 
