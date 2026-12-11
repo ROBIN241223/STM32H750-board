@@ -51,6 +51,10 @@ typedef struct {
     float mpc_clear_m;      /* smallest clearance of the last MPC trajectory */
     float push_v_ned[2];    /* rate of the repulsion offset (m/s), second-order filter */
     uint32_t explores;      /* routes flown to the closest reachable point (goal unreachable) */
+    uint32_t rrt;           /* 1 while flying an RRT* route */
+    uint32_t rrt_plans;     /* RRT* routes used */
+    uint32_t rrt_routes;    /* distinct routes the last RRT* search found */
+    float rrt_clear_m;      /* clearance that route was planned with */
 } fc_avoid_t;
 
 /* Repulsion: obstacles closer than FC_AVOID_REPEL_R_M push the position

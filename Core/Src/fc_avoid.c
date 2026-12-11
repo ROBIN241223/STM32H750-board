@@ -4,6 +4,7 @@
  */
 #include "fc_avoid.h"
 #include "fc_mpc.h"
+#include "fc_rrt.h"
 #include "fc_planner.h"
 
 #include <math.h>
@@ -26,6 +27,10 @@ void FC_Avoid_Init(fc_avoid_t *avoid, float horizon_m)
     avoid->push_v_ned[0] = 0.0f;
     avoid->push_v_ned[1] = 0.0f;
     avoid->explores = 0U;
+    avoid->rrt = 0U;
+    avoid->rrt_plans = 0U;
+    avoid->rrt_routes = 0U;
+    avoid->rrt_clear_m = 0.0f;
     avoid->clearance_m = 25.5f;
     avoid->narrow = 0U;
     avoid->nominal_inflate_m = 0.0f;
@@ -139,14 +144,14 @@ static uint32_t insert_detours(fc_mission_t *m, uint32_t index, const float *pts
     return inserted;
 }
 
-/* the straight segment keeps the MPC's hard clearance (continuous distance
- * field, not the inflated cells) */
-static bool segment_safe(float n0, float e0, float n1, float e1)
+/* the straight segment keeps `clear` (continuous distance field, not the
+ * inflated cells); a start already closer may only move away */
+static bool segment_clear(float n0, float e0, float n1, float e1, float clear)
 {
     const float len = hypotf(n1 - n0, e1 - e0);
     const int steps = (int)(len / 0.25f) + 1;
     const float d0 = FC_Planner_Distance(n0, e0, NULL, NULL);
-    const float lim = fminf(FC_MPC_HARD_CLEAR_M, d0 - 0.05f);
+    const float lim = fminf(clear, d0 - 0.05f);
     for (int k = 1; k <= steps; k++) {
         const float t = (float)k / (float)steps;
         if (FC_Planner_Distance(n0 + t * (n1 - n0), e0 + t * (e1 - e0), NULL, NULL) < lim) {
@@ -260,7 +265,7 @@ uint32_t FC_Avoid_Update(fc_avoid_t *avoid, fc_mission_t *m,
         /* final approach: re-solving next to the goal would restart the leg
          * every second and the vehicle would never settle on it */
         if (have_goal && (hypotf(gn - pn, ge - pe) < FC_AVOID_MPC_FINAL_M) &&
-            segment_safe(pn, pe, gn, ge)) {
+            segment_clear(pn, pe, gn, ge, FC_MPC_HARD_CLEAR_M)) {
             if (m->index != g) {
                 remove_detours_at(m, m->index);
                 m->revision++;
@@ -268,6 +273,15 @@ uint32_t FC_Avoid_Update(fc_avoid_t *avoid, fc_mission_t *m,
                 avoid->status = FC_AVOID_REPLANNED;
                 return avoid->status;
             }
+            return FC_AVOID_OK;
+        }
+    } else if (avoid->rrt != 0U) {
+        /* an RRT* route is checked the way it was planned: continuous
+         * clearance, not the inflated cells (they close its passages) */
+        if (have_goal && FC_Planner_PathClear(pn, pe, gn, ge, avoid->horizon_m)) {
+            avoid->rrt = 0U;
+        }
+        if (segment_clear(pn, pe, cn, ce, avoid->rrt_clear_m - 0.1f)) {
             return FC_AVOID_OK;
         }
     } else if (FC_Planner_PathClear(pn, pe, cn, ce, avoid->horizon_m)) {
@@ -283,7 +297,32 @@ uint32_t FC_Avoid_Update(fc_avoid_t *avoid, fc_mission_t *m,
     }
     float pts[2 * FC_PLANNER_MAX_PTS];
     const int n = plan_route(avoid, pn, pe, motion_heading(state), gn, ge, pts);
+    if (n < 1) {
+        /* RRT*: whole routes on the continuous distance field, several ways
+         * round tried; the shortest is flown. Nominal margin first. */
+        static const float margins[2] = { 1.5f, FC_AVOID_NARROW_INFLATE_M };
+        for (int k = 0; k < 2; k++) {
+            fc_rrt_route_t routes[FC_RRT_MAX_ROUTES];
+            const int nr = FC_Rrt_Plan(pn, pe, gn, ge, margins[k], routes, FC_RRT_MAX_ROUTES);
+            if (nr >= 1) {
+                remove_detours_at(m, m->index);
+                (void)insert_detours(m, m->index, routes[0].pts, routes[0].n_pts, galt, 1);
+                m->revision++;
+                FC_Mission_RestartLeg(m);
+                avoid->rrt = 1U;
+                avoid->rrt_plans++;
+                avoid->rrt_routes = (uint32_t)nr;
+                avoid->rrt_clear_m = margins[k];
+                avoid->mpc = 0U;
+                avoid->replans++;
+                avoid->timer_s = -FC_AVOID_REPLAN_HOLDOFF_S;
+                avoid->status = FC_AVOID_REPLANNED;
+                return avoid->status;
+            }
+        }
+    }
     if ((n < 1) && mpc_route(avoid, m, state, gn, ge, galt)) {
+        avoid->rrt = 0U;
         return avoid->status;
     }
     if (n < 1) {
@@ -325,6 +364,7 @@ uint32_t FC_Avoid_Update(fc_avoid_t *avoid, fc_mission_t *m,
     m->revision++;
     FC_Mission_RestartLeg(m);
     avoid->mpc = 0U;
+    avoid->rrt = 0U;
     avoid->replans++;
     /* hold the new route for a while: re-planning on every new lidar return
      * makes the route flicker; close-range safety is the repulsion's job */

@@ -15,6 +15,7 @@
 #include "fc_param.h"
 #include "fc_mission.h"
 #include "fc_mpc.h"
+#include "fc_rrt.h"
 #include "fc_planner.h"
 #include "fc_avoid.h"
 #include "imu_icm42688.h"
@@ -2079,12 +2080,12 @@ static void test_avoid_mpc_through_gap(void)
     }
     assert(reached);
     assert(out_again);
-    assert(av.mpc_plans >= 1U);
+    assert((av.mpc_plans + av.rrt_plans) >= 1U);    /* a fallback planner, not the grid search */
     assert(min_clear >= FC_MPC_HARD_CLEAR_M);
     assert(jmax <= 8.0f + 1e-3f);                   /* the speed cap brakes, it does not step */
     assert(vmax_gap <= FC_MISSION_SLOW_SPEED + 0.05f);
-    printf("test_avoid_mpc_through_gap: %u MPC solves, clearance %.2f m, speed %.2f m/s, jerk max %.1f, t=%.1f s OK\n",
-           av.mpc_plans, min_clear, vmax_gap, jmax, t);
+    printf("test_avoid_mpc_through_gap: %u RRT* routes, %u MPC solves, clearance %.2f m, speed %.2f m/s, jerk max %.1f, t=%.1f s OK\n",
+           av.rrt_plans, av.mpc_plans, min_clear, vmax_gap, jmax, t);
 }
 
 /* The straight way is closed by a 60 m U-shaped wall: the route is a 100+ m
@@ -2120,6 +2121,34 @@ static void test_planner_long_way_round(void)
     assert(closest > 1.0f);                           /* never through or along a wall */
     assert(NEAR(pn, 20.0f, 1e-3f) && NEAR(pe, 0.0f, 1e-3f));
     printf("test_planner_long_way_round: %d pts, %.1f m, closest wall %.2f m OK\n", k, len, closest);
+}
+
+/* RRT*: a block in the middle of the way has two ways round; both are found
+ * as distinct routes, each keeps the margin */
+static void test_rrt_two_ways_round(void)
+{
+    FC_Planner_Init(0.0f, 0.0f, 1.5f);
+    for (float n = 8.25f; n <= 12.3f; n += 0.5f) {
+        for (float e = -2.25f; e <= 2.3f; e += 0.5f) {
+            mark_cell(n, e);
+        }
+    }
+    fc_rrt_route_t r[FC_RRT_MAX_ROUTES];
+    const int k = FC_Rrt_Plan(0.0f, 0.0f, 20.0f, 0.0f, 1.5f, r, FC_RRT_MAX_ROUTES);
+    assert(k >= 2);
+    bool west = false;
+    bool east = false;
+    for (int i = 0; i < k; i++) {
+        assert(r[i].min_clear_m >= 1.5f - 1e-3f);
+        for (int j = 0; j < r[i].n_pts; j++) {
+            if ((r[i].pts[2 * j] > 7.0f) && (r[i].pts[2 * j] < 13.0f)) {
+                if (r[i].pts[2 * j + 1] < -2.0f) { west = true; }
+                if (r[i].pts[2 * j + 1] > 2.0f) { east = true; }
+            }
+        }
+    }
+    assert(west && east);
+    printf("test_rrt_two_ways_round: %d routes, %.1f m / %.1f m OK\n", k, r[0].length_m, r[1].length_m);
 }
 
 /* true world of the explore test: a box around (10, 0) with a 3 m opening in
@@ -2430,6 +2459,7 @@ int main(void)
     test_avoid_mpc_no_route_blocks();
     test_avoid_explore_finds_way();
     test_planner_long_way_round();
+    test_rrt_two_ways_round();
     test_mission_yaw();
     printf("ALL TESTS PASSED\n");
     return 0;

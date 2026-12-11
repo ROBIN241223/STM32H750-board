@@ -510,6 +510,8 @@ class AvoidState(ctypes.Structure):
         ('narrow', ctypes.c_uint32), ('nominal_inflate_m', ctypes.c_float),
         ('mpc', ctypes.c_uint32), ('mpc_plans', ctypes.c_uint32), ('mpc_clear_m', ctypes.c_float),
         ('push_v_ned', ctypes.c_float * 2), ('explores', ctypes.c_uint32),
+        ('rrt', ctypes.c_uint32), ('rrt_plans', ctypes.c_uint32), ('rrt_routes', ctypes.c_uint32),
+        ('rrt_clear_m', ctypes.c_float),
     ]
 
 
@@ -1118,6 +1120,9 @@ def main():
                         'replans': int(avoid.replans),
                         'mpc': int(avoid.mpc) if AVOID else 0,
                         'mpc_plans': int(avoid.mpc_plans) if AVOID else 0,
+                        'rrt': int(avoid.rrt) if AVOID else 0,
+                        'rrt_plans': int(avoid.rrt_plans) if AVOID else 0,
+                        'rrt_routes': int(avoid.rrt_routes) if AVOID else 0,
                         'clearance': float(avoid.clearance_m) if AVOID else -1.0,
                         'push': math.hypot(avoid.push_ned[0], avoid.push_ned[1]) if AVOID else 0.0,
                         'occupied': int(_lib.FC_Planner_OccupiedCount()) if AVOID else 0,
@@ -1294,6 +1299,7 @@ def main():
                         it[0], _MAV_NAME.get(it[0], '?'), '*' if it[8] & 1 else '',
                         it[5], it[6], it[7], it[3]) for it in items_c)
                     algo = (('MPC clear=%.2f' % avoid.mpc_clear_m) if avoid.mpc else
+                            ('RRT* %d-routes margin=%.1f' % (avoid.rrt_routes, avoid.rrt_clear_m)) if avoid.rrt else
                             ('explore #%d' % avoid.explores) if avoid.explores > _explores_seen else 'HybridA*')
                     _explores_seen = int(avoid.explores)
                     print(f'-> QUY DAO MOI [{algo}] (rev {last_revision}, lenh hien tai #{cur}): {desc}', flush=True)

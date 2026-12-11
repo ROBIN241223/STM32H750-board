@@ -2228,3 +2228,21 @@ bash gazebo_sim/run_qgc_sitl.sh
   p99 11,8–12,9 (bản gốc 7,5–10,1). Thành phần chậm (> 0,5 s) RMS 2,4–2,5 (bản gốc 1,7–2,3).
   Vậy độ mượt theo RMS và p99 **chưa tốt hơn**; phần còn lại chủ yếu là phản hồi bộ điều khiển
   (bay thẳng không vật cản vẫn ở mức RMS khoảng 4).
+
+### Bổ sung — RRT* nhiều tuyến (cùng ngày)
+
+**Đã triển khai**
+- `fc_rrt.c/.h`: RRT* trên trường khoảng cách liên tục.
+  - Mỗi lần chạy: 900 nút, bước 1,5 m, bán kính rewire 3,5 m, goal bias 10%, rút gọn đường.
+  - Mỗi lần gọi chạy 4 seed. Các lần sau tránh hành lang của tuyến đã có, nên tìm ra đường
+    vòng phía khác. Giữ tối đa 3 tuyến khác nhau (lệch > 3 m), sắp theo độ dài.
+- Chuỗi trong `fc_avoid.c`: Hybrid A* (+ đường vòng lưới) → RRT* (lề 1,5 rồi 1,0 m, bay tuyến
+  ngắn nhất) → MPC → tự khám phá → hỏi QGC.
+  - Trong lúc bay tuyến RRT*, các chặng được kiểm tra bằng khoảng cách liên tục.
+  - Log `replan` ghi `algo=RRT*_N-routes`; lệnh `avoid` hiển thị số tuyến tìm được.
+- Test `test_rrt_two_ways_round`: khối giữa đường → 2 tuyến vòng hai phía (21,8 m mỗi tuyến),
+  đều giữ lề 1,5 m. Trong test khe, RRT* (1 tuyến) thay cho MPC. Firmware build sạch.
+- Một lần gọi (4 seed) mất khoảng 15 ms trên PC; trên STM32 chưa đo.
+
+**Chưa kiểm chứng**
+- Chưa bay RRT* trên Gazebo (chưa có chuyến bay nào dùng bản này).

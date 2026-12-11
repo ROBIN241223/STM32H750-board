@@ -58,6 +58,7 @@ Core/Src/fc_mission.c \
 Core/Src/fc_planner.c \
 Core/Src/fc_avoid.c \
 Core/Src/fc_mpc.c \
+Core/Src/fc_rrt.c \
 Core/Src/fc_gps.c \
 Core/Src/fc_compass.c \
 Core/Src/gps_parser.c \
