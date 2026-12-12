@@ -252,7 +252,7 @@ Protocol: `Core/Inc/fc_rftlm.h`. Every frame is at most 32 bytes, so one frame =
 - PC app: watches USB serial ports every second, tries each baud rate and connects to the
   one carrying FC telemetry; it reconnects after an unplug.
 
-The PC app is a separate repo, `drone-rf-tuner` (Qt 6). It copies
+The PC app is a separate repo, [drone-rf-tuner](https://github.com/ROBIN241223/drone-rf-tuner) (Qt 6). It copies
 `fc_rftlm`, `fc_devscan` and `fc_rate` from here with its `sync_fw.sh`.
 
 ```bash
