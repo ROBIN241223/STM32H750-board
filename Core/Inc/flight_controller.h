@@ -47,6 +47,14 @@ void FC_Request_Disarm(void);
 void FC_Task(void *argument);
 const fc_health_t *FC_GetHealth(void);
 
+/* Rate-loop PID tuning (roll=0, pitch=1, yaw=2), safe to call from any task.
+ * Request queues new gains; FC_Task applies them between control cycles while the
+ * guard is in NORMAL mode (it owns the gains in STAB/RECOVER). Returns false if a
+ * request for that axis is still pending or the values are not finite / out of range. */
+bool FC_RatePid_Request(uint32_t axis, float kp, float ki, float kd);
+/* Gains currently applied to the rate controller. */
+bool FC_RatePid_Get(uint32_t axis, float *kp, float *ki, float *kd);
+
 #ifdef __cplusplus
 }
 #endif

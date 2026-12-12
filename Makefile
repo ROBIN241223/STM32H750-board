@@ -65,6 +65,11 @@ Core/Src/fc_compass.c \
 Core/Src/gps_parser.c \
 Core/Src/gps_port_null.c \
 Core/Src/gps_port_uart.c \
+Core/Src/fc_rftlm.c \
+Core/Src/rf_link.c \
+Core/Src/fc_devscan.c \
+Core/Src/devscan_hal.c \
+Core/Src/nrf24.c \
 Core/Src/flight_controller.c \
 Core/Src/fdcan_comm.c \
 Core/Src/sd_logger.c \

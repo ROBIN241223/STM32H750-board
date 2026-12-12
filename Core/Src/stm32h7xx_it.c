@@ -255,5 +255,11 @@ void TIM16_IRQHandler(void)
 }
 
 /* USER CODE BEGIN 1 */
+extern UART_HandleTypeDef huart7;
+
+void UART7_IRQHandler(void)    /* GPS 1 */
+{
+  HAL_UART_IRQHandler(&huart7);
+}
 
 /* USER CODE END 1 */

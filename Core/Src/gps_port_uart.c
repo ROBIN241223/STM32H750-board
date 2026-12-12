@@ -3,15 +3,15 @@
 #include "stm32h7xx_hal.h"
 #include <string.h>
 
-/* USART3 carries the GNSS receiver (USART1 is the debug console, USART2 the
- * ROS2 link). The interrupt only pushes bytes into a ring; the parser runs in
+/* UART7 carries GPS 1 (README hardware table; USART1 is the debug console,
+ * USART2 the ROS2 link, USART3 the RF link). The interrupt only pushes bytes into a ring; the parser runs in
  * task context so the control loop never pays for framing inside an ISR and
  * so a partially received sentence can never be read half-parsed.
  */
 
 #define GPS_UART_RX_RING 512U
 
-extern UART_HandleTypeDef huart3;
+extern UART_HandleTypeDef huart7;
 
 static uint8_t rx_ring[GPS_UART_RX_RING];
 static volatile uint32_t rx_head;
@@ -34,7 +34,7 @@ bool GPS_Port_UartInit(void)
     if (uart_started != 0U) {
         return true;
     }
-    if (HAL_UART_Receive_IT(&huart3, &rx_byte, 1U) != HAL_OK) {
+    if (HAL_UART_Receive_IT(&huart7, &rx_byte, 1U) != HAL_OK) {
         return false;
     }
     uart_started = 1U;
@@ -55,15 +55,15 @@ void GPS_Port_RxByte(uint8_t byte)
     }
     /* Re-arm here so the receive buffer stays private to this module. */
     if (uart_started != 0U) {
-        (void)HAL_UART_Receive_IT(&huart3, &rx_byte, 1U);
+        (void)HAL_UART_Receive_IT(&huart7, &rx_byte, 1U);
     }
 }
 
 void GPS_Port_UartRearm(void)
 {
-    __HAL_UART_CLEAR_OREFLAG(&huart3);
+    __HAL_UART_CLEAR_OREFLAG(&huart7);
     if (uart_started != 0U) {
-        (void)HAL_UART_Receive_IT(&huart3, &rx_byte, 1U);
+        (void)HAL_UART_Receive_IT(&huart7, &rx_byte, 1U);
     }
 }
 

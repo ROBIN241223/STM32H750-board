@@ -24,6 +24,7 @@
 #include "fdcan_comm.h"
 #include "sd_logger.h"
 #include "ota_update.h"
+#include "rf_link.h"
 /* USER CODE END Includes */
 
 /* Private define ------------------------------------------------------------*/
@@ -197,12 +198,15 @@ void MX_FREERTOS_Init(void)
             .priority = TASK_PRIO_SDLOG,
         });
 
+    /* RF telemetry + PID tuning over USART3 (NRF24L01 bridge) */
+    xTaskCreate(RF_Link_Task, "rflink", 1024, NULL, osPriorityBelowNormal, NULL);   /* printf + scan buffers */
+
     /* Start heartbeat as a bare FreeRTOS task (uses DEBUG UART) */
     xTaskCreate(System_Heartbeat_Task, "heartbeat", 256 * 4, NULL,
                  osPriorityBelowNormal, NULL);
 
     DEBUG_INFO("[RTOS] All tasks created");
-    DEBUG_INFO("[RTOS] Tasks: ros2Comm, sensor, motor, flight, fdcan, sdlog, heartbeat, default");
+    DEBUG_INFO("[RTOS] Tasks: ros2Comm, sensor, motor, flight, fdcan, sdlog, rflink, heartbeat, default");
 
     /* USER CODE END RTOS_THREADS */
 }

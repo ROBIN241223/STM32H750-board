@@ -500,13 +500,13 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
 {
     if (huart->Instance == USART1) {
         /* Debug UART: read byte and feed into debug ring buffer */
-        uint8_t byte = huart->pRxBuffPtr[0];
+        uint8_t byte = huart->pRxBuffPtr[-1];   /* HAL advanced the pointer past the byte */
         Debug_RxByte(byte);
         Debug_RearmRx();
     }
     else if (huart->Instance == USART2) {
         /* ROS2 UART: read byte and feed into ROS2 ring buffer */
-        uint8_t byte = huart->pRxBuffPtr[0];
+        uint8_t byte = huart->pRxBuffPtr[-1];   /* HAL advanced the pointer past the byte */
         rx_buffer[rx_head] = byte;
         rx_head = (rx_head + 1) % ROS2_RX_BUFFER_SIZE;
         rx_count++;
@@ -514,10 +514,9 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
             rx_count = ROS2_RX_BUFFER_SIZE;
         HAL_UART_Receive_IT(&huart2, &rx_buffer[rx_head], 1);
     }
-    else if (huart->Instance == USART3) {
-        /* GNSS UART: the GPS port owns the ring and the re-arm */
-        uint8_t byte = huart->pRxBuffPtr[0];
-        GPS_Port_RxByte(byte);
+    else if (huart->Instance == UART7) {
+        /* GPS 1: the GPS port owns the ring and the re-arm */
+        GPS_Port_RxByte(huart->pRxBuffPtr[-1]);
     }
 }
 
@@ -536,7 +535,7 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
         __HAL_UART_CLEAR_OREFLAG(&huart2);
         HAL_UART_Receive_IT(&huart2, &rx_buffer[rx_head], 1);
     }
-    else if (huart->Instance == USART3) {
+    else if (huart->Instance == UART7) {
         GPS_Port_UartRearm();
     }
 }

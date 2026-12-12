@@ -22,7 +22,7 @@
 Blocker cần nhớ:
 
 - Shell runner đã hoạt động trở lại: `make`, host `gcc` và `colcon` (ROS 2 Jazzy) đều chạy được; không còn bị chặn bởi thiếu XMOS XTC Tools.
-- Schematic đã được parse từ `/home/duc/Downloads/FMUH750.pdf` (24/09/2026) + xác nhận qua board (25/09/2026): **SPI1=IMU0** (SCK PA5, MISO PB4, MOSI PD7, CS/NSS PA15), **SPI2=IMU1** (SCK PB10, MISO PB14, MOSI PB15, CS/NSS PB12). NSS chính là CS của từng ICM — connector không có net **DRDY/INT** riêng → backend IMU dùng **polling SPI** (không EXTI). Cả 2 chip lắp phẳng, trục X hướng front → **ROTATION_NONE** (không xoay trục). U18 = NRF24L01 UART trên USART3.
+- Schematic đã được parse từ `/home/duc/Downloads/FMUH750.pdf` (24/09/2026) + xác nhận qua board (25/09/2026): **SPI1=IMU0** (SCK PA5, MISO PB4, MOSI PD7, CS/NSS PA15), **SPI2=IMU1** (SCK PB10, MISO PB14, MOSI PB15, CS/NSS PB12). NSS chính là CS của từng ICM — connector không có net **DRDY/INT** riêng → backend IMU dùng **polling SPI** (không EXTI). Cả 2 chip lắp phẳng, trục X hướng front → **ROTATION_NONE** (không xoay trục). U18 = NRF24L01 UART trên USART3 (theo schematic). **12/12/2026: người dùng xác nhận đang dùng nRF24L01 SPI trần trên SPI4 (CSN PE11, CE PD4, IRQ PD14), phía PC là ESP32 + nRF24 — firmware đã chuyển sang SPI4; cần đối chiếu lại với board thật.**
 - Chưa có barometer/odometry cho altitude loop trên firmware thật; `fc_position.c` mới chạy được ở mức host test / cần kiểm chứng trên sim.
 
 ## Quy ước trạng thái
@@ -2411,3 +2411,52 @@ chưa được dùng thật vì tránh vật cản chưa nối vào `FC_Task`.
 **Còn lại từ audit (chưa sửa):** OTA DATA không chặn ghi quá `total_size` (5), không có
 rollback (6), chưa có test C cho bộ đọc ROS2 (7), bộ đếm vòng đệm UART tranh chấp với ngắt (8),
 `debug_example.c` là mã chết (9), CRC32 viết hai lần (10).
+
+
+## Nhật ký phiên 12/12/2026 — Telemetry RF + chỉnh PID từ máy tính (Qt)
+
+**Đã làm:**
+- `fc_rftlm.h/.c` (C thuần): giao thức nhị phân A5 5A + CRC16-CCITT; khung telemetry 27 byte
+  (vừa 1 gói NRF24 32 byte) gồm xung 4 motor (µs, lấy từ `motor_state.pwm_us` = giá trị TIM2 đang
+  xuất), roll/pitch/yaw (0,01°), cờ armed/output; khung PID/SET_PID/GET_PID/ACK.
+- `rf_link.c`: task 50 Hz trên USART3, gửi PID mỗi trục mỗi 1 s, nhận SET_PID/GET_PID.
+- `FC_RatePid_Request/Get` (`flight_controller.c`): chỉnh Kp/Ki/Kd vòng rate an toàn đa luồng;
+  `FC_Task` áp dụng giữa hai chu kỳ, chỉ khi guard ở NORMAL, cập nhật cả base gain của guard
+  và bảng param `MC_*RATE_P/I/D`.
+- `tools/rf_tuner` (Qt 6 Widgets/Charts/SerialPort): đồ thị xung motor, góc, tốc độ khung; bảng
+  PID 5 chữ số thập phân; tab thiết kế PID chạy chính `fc_rate.c` trên mô hình; `fake_fc.py`
+  giả lập FC qua pty.
+- Chuyển GPS sang UART7 (đúng bảng phần cứng), USART3 cho RF; bật NVIC USART3/UART7 trong
+  `USER CODE` (trước đó chưa bật nên GPS trên USART3 chưa bao giờ nhận được byte).
+- Sửa lỗi có sẵn: callback RX của USART1/USART2 đọc `pRxBuffPtr[0]` trong khi HAL đã tăng con
+  trỏ → đọc nhầm byte kế tiếp; nay đọc `pRxBuffPtr[-1]`.
+
+**Đã kiểm chứng:** `tests/test_fc_rftlm.c` ALL TESTS PASSED (ASan/UBSan); `test_fc_math.c` vẫn
+PASS; firmware `make` không cảnh báo (text 143860 B); rf_tuner build sạch; chạy với `fake_fc.py`
+(mất 2% gói): 47 khung/s nhận, FC 50,1 Hz, 0 lỗi CRC, SET_PID roll 0.12345/0.06789/0.00123
+→ ACK OK và FC báo lại đúng giá trị.
+
+**Chưa kiểm chứng:** chưa chạy trên board + module NRF24 thật (tốc độ UART/không khí của
+module, mất gói thật); `rf_link.c` chỉ được build, chưa có test; mô hình plant trong tab thiết kế
+cần nhận dạng từ log bay thật.
+
+## Nhật ký phiên 12/12/2026 (tiếp) — Tự nhận module (plug and play), nRF24 SPI4, cầu ESP32
+
+### Đã triển khai
+- `fc_devscan.c/.h`: quét I2C1 (0x08–0x77 + đọc chip ID; BMM150 bật nguồn trước khi đọc), SPI1/SPI2 (WHO_AM_I/chip ID).
+- `devscan_hal.c/.h`: glue HAL; tắt NSS pulse của SPI1/SPI2 lúc chạy (không sửa `MX_SPI*_Init`).
+- `nrf24.c/.h`: driver nRF24 C thuần, dùng chung cho FC và ESP32. FC = PTX, mỗi frame một gói; PC→FC đi trong ACK payload.
+- `rf_link.c`: chuyển từ USART3 sang nRF24 SPI4; khởi tạo lại radio khi cắm lại; quét lại cảm biến mỗi 2 s **chỉ khi disarm**; gửi DEVICES + NRFCFG khi có thay đổi, mỗi 5 s, và khi PC hỏi.
+- Giao thức: thêm DEVICES/NRFCFG/GET_DEVICES; mỗi frame ≤ 32 byte (DEVICES tối đa 6 mục).
+- Gỡ phần USART3 thêm ở phiên trước (USART3 giờ trống); GPS vẫn ở UART7.
+- `tools/esp32_nrf_bridge/`: firmware cầu ESP32 (PlatformIO, Arduino), tự dò kênh 0–125, lệnh AT?/AT+FREQ=/AT+SCAN.
+- App Qt tách thành dự án riêng `~/Documents/drone-rf-tuner` (tự nhận cổng USB + baud, bảng thiết bị, so cấu hình radio, quét kênh).
+
+### Đã kiểm chứng
+- Host test: `test_nrf24` (2 chip giả: ACK payload, mất gói, lệch kênh, rút/cắm lại), `test_bridge_core`, `test_fc_rftlm`, `test_fc_devscan`, `test_fc_math` — tất cả PASS.
+- `make`: không warning (text 150068 B).
+- App Qt + FC giả: tự kết nối khi cổng xuất hiện, 50 frame/s, quét kênh 2400→2476 tìm được FC, SET_PID có ACK.
+
+### Chưa xác định
+- Chưa chạy trên phần cứng thật: dây SPI4/CE, nRF24 thật, ESP32 (máy không có toolchain ESP32, chỉ kiểm tra cú pháp với header giả).
+- Mâu thuẫn schematic (UART/USART3) với xác nhận của người dùng (SPI4) — cần đo lại trên board.

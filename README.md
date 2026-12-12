@@ -38,7 +38,7 @@ STM32H750VBTx flight controller firmware với tích hợp ROS2 qua UART trên R
 | IMU 1 (ICM-42688) | SPI2 (SCK:PB10, MISO:PB14, MOSI:PB15, CS:PB12) @ 16MHz |
 | Compass | BMM150 over I2C1 (SCL:PB8, SDA:PB9) |
 | Camera | DCMI 8-bit parallel |
-| RC radio | NRF24L01 (UART-transparent) over USART3 (PD8/PD9) + GPIO PD4/PD14 |
+| RC radio | nRF24L01 on SPI4 (PE12/PE13/PE14), CSN PE11, CE PD4, IRQ PD14 |
 | GPS 1 | UART7 (PE7-RX, PE8-TX) |
 | GPS 2 | UART4 (PD0-RX, PD1-TX) |
 | RTOS | FreeRTOS 10.6.2 |
@@ -68,7 +68,7 @@ STM32 GND               ──  RPi GND
 |-----------|------|------|----------|
 | USART1 | PA9/PA10 (RTS:PA11, CTS:PA12) | 115200 | Debug console |
 | USART2 | PD5/PA3 | 115200 | ROS2 bridge |
-| USART3 | PD8/PD9 | 115200 | NRF24L01 RC radio (UART-transparent) |
+| USART3 | PD8/PD9 | 115200 | free |
 | UART4 | PD0-RX/PD1-TX | 115200 | GPS 2 |
 | UART7 | PE7-RX/PE8-TX | 115200 | GPS 1 |
 
@@ -222,6 +222,54 @@ picks one of four choices (1 retry, 2 land here, 3 back to the start of the leg,
 home and land). Details, console commands
 and measured results: [gazebo_sim/README.md](gazebo_sim/README.md#obstacle-avoidance).
 All of this has been verified in Gazebo only, not on the real board.
+
+## RF telemetry + PID tuner (nRF24L01 on SPI4, ESP32 bridge)
+
+```
+FC (STM32H750)                         PC
+rf_link.c -- SPI4 -- nRF24  ~~~~~~~~  nRF24 -- SPI -- ESP32 -- USB -- rf_tuner (Qt)
+   PTX: 1 frame per packet               PRX: PC->FC frames go back in ACK payloads
+```
+
+Wiring on the FC: SPI4 SCK PE12, MISO PE13, MOSI PE14, CSN PE11 (CubeMX label `LCD_CS`),
+CE PD4, IRQ PD14 (not used: the driver polls STATUS). `rf_link.c` reconfigures SPI4 at start
+(8-bit, 7.5 MHz, software CSN) and drives PD4 as an output, so a CubeMX regenerate cannot undo it.
+Radio defaults (`Core/Inc/nrf24.h`): channel 76 (2476 MHz), 1 Mbps, address `D7:0E:24:C3:5A`,
+auto-ack with 3 retries, dynamic payloads.
+
+What the FC sends at 50 Hz: the pulse width each motor is actually getting from TIM2 (µs,
+0 = no pulse), roll/pitch/yaw from the estimator, and every second the rate-loop Kp/Ki/Kd of each
+axis. The PC can set Kp/Ki/Kd (float32, any decimal) per axis. `FC_Task` applies them between
+control cycles, only while the guard is in NORMAL mode, and answers with an ACK.
+Protocol: `Core/Inc/fc_rftlm.h`. Every frame is at most 32 bytes, so one frame = one packet.
+
+**Plug and play**
+- FC radio: checked every 2 s, re-initialised as soon as it answers again after a replug.
+- FC sensors: SPI1/SPI2 (WHO_AM_I) and I2C1 (0x08–0x77 + chip ID) are rescanned every 2 s,
+  **only while disarmed**. A sensor plugged in or removed is reported to the PC at once.
+- ESP32 bridge: on power-up, and after 1 s without FC packets, it hops channels 0–125 until
+  it hears the FC, then stays there.
+- PC app: watches USB serial ports every second, tries each baud rate and connects to the
+  one carrying FC telemetry; it reconnects after an unplug.
+
+The PC app is a separate repo, `drone-rf-tuner` (Qt 6). It copies
+`fc_rftlm`, `fc_devscan` and `fc_rate` from here with its `sync_fw.sh`.
+
+```bash
+# ESP32 bridge (PlatformIO). Wiring: nRF24 SCK 18, MISO 19, MOSI 23, CSN 5, CE 4, 3.3 V
+cd tools/esp32_nrf_bridge && pio run -t upload
+
+# Host tests: radio driver (two simulated chips), bridge logic, protocol, device scan
+gcc -std=c11 -Wall -Wextra -ICore/Inc tests/test_nrf24.c Core/Src/nrf24.c -o /tmp/t && /tmp/t
+gcc -std=c11 -Wall -Wextra -ICore/Inc -Itools/esp32_nrf_bridge/src tools/esp32_nrf_bridge/test/test_bridge_core.c \
+  tools/esp32_nrf_bridge/src/bridge_core.c Core/Src/nrf24.c Core/Src/fc_devscan.c Core/Src/fc_rftlm.c -lm -o /tmp/t && /tmp/t
+gcc -std=c11 -Wall -Wextra -ICore/Inc tests/test_fc_rftlm.c Core/Src/fc_rftlm.c Core/Src/fc_devscan.c -lm -o /tmp/t && /tmp/t
+gcc -std=c11 -Wall -Wextra -ICore/Inc tests/test_fc_devscan.c Core/Src/fc_devscan.c -o /tmp/t && /tmp/t
+```
+
+The GPS port reads UART7 (GPS 1 in the hardware table); its interrupt is enabled in the
+`USER CODE` block of `stm32h7xx_hal_msp.c` and the handler is in `stm32h7xx_it.c`.
+USART3 (PD8/PD9) is now free.
 
 ## Flash via ST-Link
 

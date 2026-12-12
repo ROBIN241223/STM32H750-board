@@ -64,6 +64,70 @@ typedef struct {
 } fc_telemetry_ctx_t;
 static fc_telemetry_ctx_t telemetry;
 
+/* Rate PID tuning requests from other tasks (RF link), applied in FC_Task. */
+static const char *const rate_pid_names[3][3] = {
+    { "MC_ROLLRATE_P", "MC_ROLLRATE_I", "MC_ROLLRATE_D" },
+    { "MC_PITCHRATE_P", "MC_PITCHRATE_I", "MC_PITCHRATE_D" },
+    { "MC_YAWRATE_P", "MC_YAWRATE_I", "MC_YAWRATE_D" },
+};
+static volatile uint32_t rate_pid_pending;   /* bit n = axis n waiting */
+static float rate_pid_req[3][3];
+
+bool FC_RatePid_Request(uint32_t axis, float kp, float ki, float kd)
+{
+    const float g[3] = { kp, ki, kd };
+    bool ok = axis < 3U;
+    for (uint32_t i = 0U; ok && (i < 3U); i++) {
+        ok = isfinite(g[i]) && (g[i] >= 0.0f) && (g[i] <= 10.0f);
+    }
+    if (!ok) {
+        return false;
+    }
+    taskENTER_CRITICAL();
+    ok = (rate_pid_pending & (1UL << axis)) == 0U;
+    if (ok) {
+        memcpy(rate_pid_req[axis], g, sizeof(g));
+        rate_pid_pending |= (1UL << axis);
+    }
+    taskEXIT_CRITICAL();
+    return ok;
+}
+
+bool FC_RatePid_Get(uint32_t axis, float *kp, float *ki, float *kd)
+{
+    if ((axis >= 3U) || (kp == NULL) || (ki == NULL) || (kd == NULL)) {
+        return false;
+    }
+    return FC_Param_GetFloat(rate_pid_names[axis][0], kp) &&
+           FC_Param_GetFloat(rate_pid_names[axis][1], ki) &&
+           FC_Param_GetFloat(rate_pid_names[axis][2], kd);
+}
+
+/* Called from FC_Task only. The guard snapshots P/D as its base gains and
+ * restores them when it leaves STAB/RECOVER, so the snapshot is updated too. */
+static void apply_rate_pid_requests(void)
+{
+    if ((rate_pid_pending == 0U) || (guard_state.mode != FC_GUARD_MODE_NORMAL)) {
+        return;
+    }
+    taskENTER_CRITICAL();
+    for (uint32_t a = 0U; a < 3U; a++) {
+        if ((rate_pid_pending & (1UL << a)) == 0U) {
+            continue;
+        }
+        rate_config.gain_rate_p[a] = rate_pid_req[a][0];
+        rate_config.gain_rate_i[a] = rate_pid_req[a][1];
+        rate_config.gain_rate_d[a] = rate_pid_req[a][2];
+        guard_state.base_gain_rate_p[a] = rate_pid_req[a][0];
+        guard_state.base_gain_rate_d[a] = rate_pid_req[a][2];
+        for (uint32_t k = 0U; k < 3U; k++) {
+            (void)FC_Param_SetFloat(rate_pid_names[a][k], rate_pid_req[a][k]);
+        }
+    }
+    rate_pid_pending = 0U;
+    taskEXIT_CRITICAL();
+}
+
 /* PX4 work-queue style callbacks, run cooperatively by FC_Sched_Tick.       */
 static void publish_sensors(void *ctx, uint32_t elapsed_us)
 {
@@ -377,6 +441,7 @@ void FC_Task(void *argument)
     for (;;) {
         /* Single cooperative tick source; callbacks publish orb topics.     */
         FC_Sched_Tick(&control_sched, 2000U);
+        apply_rate_pid_requests();
         telemetry.armed = setpoint.armed ? 1U : 0U;
         telemetry.guard_mode = health.guard_mode;
         telemetry.landed = health.land_landed;

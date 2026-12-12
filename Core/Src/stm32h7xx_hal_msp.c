@@ -1237,6 +1237,9 @@ void HAL_UART_MspInit(UART_HandleTypeDef* huart)
     HAL_GPIO_Init(GPIOE, &GPIO_InitStruct);
 
     /* USER CODE BEGIN UART7_MspInit 1 */
+    /* RX interrupt for GPS 1; the ISR only fills the ring. */
+    HAL_NVIC_SetPriority(UART7_IRQn, 6, 0);
+    HAL_NVIC_EnableIRQ(UART7_IRQn);
 
     /* USER CODE END UART7_MspInit 1 */
   }
@@ -1402,6 +1405,7 @@ void HAL_UART_MspDeInit(UART_HandleTypeDef* huart)
     HAL_GPIO_DeInit(GPIOE, GPIO_PIN_7|GPIO_PIN_8);
 
     /* USER CODE BEGIN UART7_MspDeInit 1 */
+    HAL_NVIC_DisableIRQ(UART7_IRQn);
 
     /* USER CODE END UART7_MspDeInit 1 */
   }
