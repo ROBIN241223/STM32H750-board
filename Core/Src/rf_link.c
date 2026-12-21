@@ -3,6 +3,7 @@
 #include "fc_orb.h"
 #include "flight_controller.h"
 #include "ros2_motor.h"
+#include "ros2_sensor.h"
 #include "devscan_hal.h"
 #include "debug_uart.h"
 #include "nrf24.h"
@@ -16,7 +17,7 @@
 extern SPI_HandleTypeDef hspi4;
 
 #define RAD2DEG 57.29577951f
-#define TX_QUEUE 8U   /* telemetry + periodic PID + a GET_PID burst (3) + ACK + DEVICES + NRFCFG */
+#define TX_QUEUE 12U  /* TLM + STATE + SETPOINT + SENSORS + periodic PID + a GET_PID burst (3) + ACK + DEVICES + NRFCFG */
 #define MAX_DEVICES 16U
 #define NRF_CE_PORT GPIOD
 #define NRF_CE_PIN GPIO_PIN_4
@@ -218,6 +219,111 @@ static void build_telemetry(uint16_t seq, uint8_t *frame, size_t *len)
     *len = RFTLM_EncodeTlm(&t, frame);
 }
 
+/* body rates, rate setpoint, torque, thrust, position and velocity */
+static size_t build_state(uint8_t *frame)
+{
+    rftlm_state_t s;
+    fc_orb_vehicle_attitude_t att;
+    fc_orb_rates_setpoint_t rates;
+    fc_orb_torque_setpoint_t torque;
+    fc_orb_thrust_setpoint_t thrust;
+    fc_orb_vehicle_local_position_t lp;
+    bool have_att, have_rates, have_torque, have_thrust, have_lp;
+
+    taskENTER_CRITICAL();
+    have_att = FC_Orb_Copy(FC_ORB_VEHICLE_ATTITUDE, &att);
+    have_rates = FC_Orb_Copy(FC_ORB_VEHICLE_RATES_SETPOINT, &rates);
+    have_torque = FC_Orb_Copy(FC_ORB_VEHICLE_TORQUE_SETPOINT, &torque);
+    have_thrust = FC_Orb_Copy(FC_ORB_VEHICLE_THRUST_SETPOINT, &thrust);
+    have_lp = FC_Orb_Copy(FC_ORB_VEHICLE_LOCAL_POSITION, &lp);
+    taskEXIT_CRITICAL();
+    memset(&s, 0, sizeof(s));   /* missing topics travel as 0 */
+    for (int i = 0; i < 3; i++) {
+        if (have_att) { s.rate_deg_s[i] = att.gyro_rad_s[i] * RAD2DEG; }
+        if (have_lp && (lp.pos_valid != 0U)) {
+            s.pos_ned_m[i] = lp.pos_ned[i];
+            s.vel_ned_mps[i] = lp.vel_ned[i];
+        }
+    }
+    if (have_rates) {
+        s.rate_sp_deg_s[0] = rates.roll_rate * RAD2DEG;
+        s.rate_sp_deg_s[1] = rates.pitch_rate * RAD2DEG;
+        s.rate_sp_deg_s[2] = rates.yaw_rate * RAD2DEG;
+    }
+    if (have_torque) {
+        s.torque[0] = torque.x;
+        s.torque[1] = torque.y;
+        s.torque[2] = torque.z;
+    }
+    if (have_thrust) { s.thrust = -thrust.z; }
+    return RFTLM_EncodeState(&s, frame);
+}
+
+/* attitude setpoint (quaternion -> roll/pitch/yaw), trajectory setpoint, mission item, guard */
+static size_t build_setpoint(uint8_t *frame)
+{
+    rftlm_setpoint_t sp;
+    fc_orb_attitude_setpoint_t att_sp;
+    fc_orb_trajectory_setpoint_t traj;
+    fc_orb_vehicle_status_t status;
+    bool have_att_sp, have_traj, have_status;
+
+    taskENTER_CRITICAL();
+    have_att_sp = FC_Orb_Copy(FC_ORB_VEHICLE_ATTITUDE_SETPOINT, &att_sp);
+    have_traj = FC_Orb_Copy(FC_ORB_TRAJECTORY_SETPOINT, &traj);
+    have_status = FC_Orb_Copy(FC_ORB_VEHICLE_STATUS, &status);
+    taskEXIT_CRITICAL();
+    memset(&sp, 0, sizeof(sp));
+    if (have_att_sp && ((att_sp.q[0] != 0.0f) || (att_sp.q[1] != 0.0f) || (att_sp.q[2] != 0.0f) || (att_sp.q[3] != 0.0f))) {
+        const float w = att_sp.q[0], x = att_sp.q[1], y = att_sp.q[2], z = att_sp.q[3];
+        float sinp = 2.0f * (w * y - z * x);
+        sinp = fminf(fmaxf(sinp, -1.0f), 1.0f);
+        sp.att_sp_deg[0] = atan2f(2.0f * (w * x + y * z), 1.0f - 2.0f * (x * x + y * y)) * RAD2DEG;
+        sp.att_sp_deg[1] = asinf(sinp) * RAD2DEG;
+        sp.att_sp_deg[2] = atan2f(2.0f * (w * z + x * y), 1.0f - 2.0f * (y * y + z * z)) * RAD2DEG;
+    }
+    if (have_traj && (traj.valid != 0U)) {
+        memcpy(sp.pos_sp_ned_m, traj.pos_ned, sizeof(sp.pos_sp_ned_m));
+        memcpy(sp.vel_sp_ned_mps, traj.vel_ned, sizeof(sp.vel_sp_ned_mps));
+    }
+    if (have_traj) { sp.mode = (uint8_t)traj.mission_cmd; }
+    if (have_status) { sp.guard = (uint8_t)status.guard_mode; }
+    return RFTLM_EncodeSetpoint(&sp, frame);
+}
+
+/* raw IMU, estimator internals, battery, GPS. The FC has no truth reference: errors are n/a. */
+static size_t build_sensors(uint8_t *frame)
+{
+    rftlm_sensors_t sn;
+    fc_orb_sensor_accel_t accel;
+    fc_orb_estimator_status_t est;
+    fc_orb_sensor_gps_t gps;
+    bool have_accel, have_est, have_gps;
+
+    taskENTER_CRITICAL();
+    have_accel = FC_Orb_Copy(FC_ORB_SENSOR_ACCEL, &accel);
+    have_est = FC_Orb_Copy(FC_ORB_ESTIMATOR_STATUS, &est);
+    have_gps = FC_Orb_Copy(FC_ORB_SENSOR_GPS, &gps);
+    taskEXIT_CRITICAL();
+    memset(&sn, 0, sizeof(sn));
+    for (int i = 0; i < 3; i++) {
+        if (have_accel) { sn.accel_mps2[i] = accel.accel_mps2[i]; }
+        if (have_est) {
+            sn.mag_ut[i] = (est.mag_valid != 0U) ? est.mag_ut[i] : 0.0f;
+            sn.gyro_bias_deg_s[i] = est.gyro_bias_rad_s[i] * RAD2DEG;
+        }
+    }
+    const float vbat_mv = ROS2_Sensor_LastVbatMv();
+    sn.battery_v = vbat_mv / 1000.0f;   /* ADC3 ch0 x SENSOR_VBAT_DIVIDER_RATIO; NAN until read */
+    sn.current_a = NAN;                 /* no current sensor on this board */
+    sn.gps_sats = have_gps ? (uint8_t)fminf((float)gps.num_sats, 254.0f) : 255U;
+    sn.gps_fix = have_gps ? (uint8_t)gps.fix_type : 255U;
+    sn.gps_hdop = have_gps ? gps.hdop : NAN;
+    sn.est_yaw_err_deg = NAN;
+    sn.est_pos_err_m = NAN;
+    return RFTLM_EncodeSensors(&sn, frame);
+}
+
 static bool motors_armed(void)
 {
     const motor_state_t *ms = ROS2_Motor_GetState();
@@ -290,6 +396,11 @@ void RF_Link_Task(void *argument)
         }
         build_telemetry(seq++, frame, &len);
         queue_frame(frame, len);
+        queue_frame(frame, build_state(frame));
+        queue_frame(frame, build_setpoint(frame));
+        if ((seq % (RF_LINK_TLM_HZ / 10U)) == 0U) {   /* sensors at 10 Hz */
+            queue_frame(frame, build_sensors(frame));
+        }
         /* one PID axis per slot so a frame burst never exceeds the TX queue */
         if ((xTaskGetTickCount() - last_pid) >= pdMS_TO_TICKS(RF_LINK_PID_PERIOD_MS / 3U)) {
             last_pid = xTaskGetTickCount();

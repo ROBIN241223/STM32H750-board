@@ -34,6 +34,60 @@ static int16_t deg_to_cdeg(float deg)
     return (int16_t)lrintf(c);
 }
 
+/* value * scale -> int16, clamped, NaN -> 0 */
+static int16_t to_i16(float v, float scale)
+{
+    if (!isfinite(v)) {
+        return 0;
+    }
+    float c = v * scale;
+    if (c > 32767.0f) { c = 32767.0f; }
+    if (c < -32768.0f) { c = -32768.0f; }
+    return (int16_t)lrintf(c);
+}
+
+/* like to_i16, but "not available" (NaN) travels as -32768 instead of 0 */
+static int16_t na_i16(float v, float scale)
+{
+    if (!isfinite(v)) {
+        return (int16_t)-32768;
+    }
+    int16_t r = to_i16(v, scale);
+    return (r == -32768) ? (int16_t)-32767 : r;
+}
+
+static float from_na_i16(uint16_t raw, float scale)
+{
+    return ((int16_t)raw == -32768) ? NAN : (float)(int16_t)raw / scale;
+}
+
+/* unsigned, all ones = not available; clamps to all ones - 1 */
+static uint32_t na_uint(float v, float scale, uint32_t all_ones)
+{
+    if (!isfinite(v)) {
+        return all_ones;
+    }
+    float c = v * scale;
+    if (c < 0.0f) { c = 0.0f; }
+    if (c > (float)(all_ones - 1U)) { c = (float)(all_ones - 1U); }
+    return (uint32_t)lrintf(c);
+}
+
+/* RFTLM_STATE field order and scales: rate, rate_sp (x10), torque, thrust (x1e4), pos, vel (x100) */
+static const float k_state_scale[16] = { 10, 10, 10, 10, 10, 10, 1e4f, 1e4f, 1e4f, 1e4f, 100, 100, 100, 100, 100, 100 };
+
+static void state_fields(rftlm_state_t *st, float *f[16])
+{
+    for (int i = 0; i < 3; i++) {
+        f[i] = &st->rate_deg_s[i];
+        f[3 + i] = &st->rate_sp_deg_s[i];
+        f[6 + i] = &st->torque[i];
+        f[10 + i] = &st->pos_ned_m[i];
+        f[13 + i] = &st->vel_ned_mps[i];
+    }
+    f[9] = &st->thrust;
+}
+
 static size_t finish(uint8_t type, uint8_t len, uint8_t *out)
 {
     out[0] = RFTLM_SYNC0;
@@ -84,6 +138,56 @@ size_t RFTLM_EncodeAck(const rftlm_ack_t *ack, uint8_t *out)
     out[5] = ack->status;
     out[6] = ack->axis;
     return finish(RFTLM_ACK, RFTLM_ACK_LEN, out);
+}
+
+size_t RFTLM_EncodeState(const rftlm_state_t *st, uint8_t *out)
+{
+    if ((st == NULL) || (out == NULL)) {
+        return 0U;
+    }
+    rftlm_state_t copy = *st;
+    float *f[16];
+    state_fields(&copy, f);
+    for (int i = 0; i < 16; i++) {
+        put_u16(out + 4 + 2 * i, (uint16_t)to_i16(*f[i], k_state_scale[i]));
+    }
+    return finish(RFTLM_STATE, RFTLM_STATE_LEN, out);
+}
+
+size_t RFTLM_EncodeSetpoint(const rftlm_setpoint_t *sp, uint8_t *out)
+{
+    if ((sp == NULL) || (out == NULL)) {
+        return 0U;
+    }
+    for (int i = 0; i < 3; i++) {
+        put_u16(out + 4 + 2 * i, (uint16_t)to_i16(sp->att_sp_deg[i], 100.0f));
+        put_u16(out + 10 + 2 * i, (uint16_t)to_i16(sp->pos_sp_ned_m[i], 100.0f));
+        put_u16(out + 16 + 2 * i, (uint16_t)to_i16(sp->vel_sp_ned_mps[i], 100.0f));
+    }
+    out[22] = sp->mode;
+    out[23] = sp->guard;
+    return finish(RFTLM_SETPOINT, RFTLM_SETPOINT_LEN, out);
+}
+
+size_t RFTLM_EncodeSensors(const rftlm_sensors_t *sn, uint8_t *out)
+{
+    if ((sn == NULL) || (out == NULL)) {
+        return 0U;
+    }
+    uint8_t *p = out + 4;
+    for (int i = 0; i < 3; i++) {
+        put_u16(p + 2 * i, (uint16_t)to_i16(sn->accel_mps2[i], 100.0f));
+        put_u16(p + 6 + 2 * i, (uint16_t)to_i16(sn->mag_ut[i], 10.0f));
+        put_u16(p + 12 + 2 * i, (uint16_t)to_i16(sn->gyro_bias_deg_s[i], 100.0f));
+    }
+    put_u16(p + 18, (uint16_t)na_uint(sn->battery_v, 1000.0f, 0xFFFFU));
+    put_u16(p + 20, (uint16_t)na_i16(sn->current_a, 100.0f));
+    p[22] = sn->gps_sats;
+    p[23] = sn->gps_fix;
+    p[24] = (uint8_t)na_uint(sn->gps_hdop, 10.0f, 0xFFU);
+    put_u16(p + 25, (uint16_t)na_i16(sn->est_yaw_err_deg, 100.0f));
+    put_u16(p + 27, (uint16_t)na_uint(sn->est_pos_err_m, 100.0f, 0xFFFFU));
+    return finish(RFTLM_SENSORS, RFTLM_SENSORS_LEN, out);
 }
 
 size_t RFTLM_EncodeGetPid(uint8_t *out)
@@ -229,6 +333,55 @@ bool RFTLM_ParseAck(const rftlm_decoder_t *dec, rftlm_ack_t *ack)
     ack->cmd = dec->payload[0];
     ack->status = dec->payload[1];
     ack->axis = dec->payload[2];
+    return true;
+}
+
+bool RFTLM_ParseState(const rftlm_decoder_t *dec, rftlm_state_t *st)
+{
+    if ((dec == NULL) || (st == NULL) || (dec->type != RFTLM_STATE) || (dec->len != RFTLM_STATE_LEN)) {
+        return false;
+    }
+    float *f[16];
+    state_fields(st, f);
+    for (int i = 0; i < 16; i++) {
+        *f[i] = (float)(int16_t)get_u16(dec->payload + 2 * i) / k_state_scale[i];
+    }
+    return true;
+}
+
+bool RFTLM_ParseSetpoint(const rftlm_decoder_t *dec, rftlm_setpoint_t *sp)
+{
+    if ((dec == NULL) || (sp == NULL) || (dec->type != RFTLM_SETPOINT) || (dec->len != RFTLM_SETPOINT_LEN)) {
+        return false;
+    }
+    for (int i = 0; i < 3; i++) {
+        sp->att_sp_deg[i] = (float)(int16_t)get_u16(dec->payload + 2 * i) / 100.0f;
+        sp->pos_sp_ned_m[i] = (float)(int16_t)get_u16(dec->payload + 6 + 2 * i) / 100.0f;
+        sp->vel_sp_ned_mps[i] = (float)(int16_t)get_u16(dec->payload + 12 + 2 * i) / 100.0f;
+    }
+    sp->mode = dec->payload[18];
+    sp->guard = dec->payload[19];
+    return true;
+}
+
+bool RFTLM_ParseSensors(const rftlm_decoder_t *dec, rftlm_sensors_t *sn)
+{
+    if ((dec == NULL) || (sn == NULL) || (dec->type != RFTLM_SENSORS) || (dec->len != RFTLM_SENSORS_LEN)) {
+        return false;
+    }
+    const uint8_t *p = dec->payload;
+    for (int i = 0; i < 3; i++) {
+        sn->accel_mps2[i] = (float)(int16_t)get_u16(p + 2 * i) / 100.0f;
+        sn->mag_ut[i] = (float)(int16_t)get_u16(p + 6 + 2 * i) / 10.0f;
+        sn->gyro_bias_deg_s[i] = (float)(int16_t)get_u16(p + 12 + 2 * i) / 100.0f;
+    }
+    sn->battery_v = (get_u16(p + 18) == 0xFFFFU) ? NAN : (float)get_u16(p + 18) / 1000.0f;
+    sn->current_a = from_na_i16(get_u16(p + 20), 100.0f);
+    sn->gps_sats = p[22];
+    sn->gps_fix = p[23];
+    sn->gps_hdop = (p[24] == 0xFFU) ? NAN : (float)p[24] / 10.0f;
+    sn->est_yaw_err_deg = from_na_i16(get_u16(p + 25), 100.0f);
+    sn->est_pos_err_m = (get_u16(p + 27) == 0xFFFFU) ? NAN : (float)get_u16(p + 27) / 100.0f;
     return true;
 }
 

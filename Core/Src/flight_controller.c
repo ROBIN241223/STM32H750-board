@@ -8,6 +8,7 @@
 #include "fc_gps.h"
 #include "fc_compass.h"
 #include "fc_mission.h"
+#include "fc_hover.h"
 #include "gps_port.h"
 #include "FreeRTOS.h"
 #include "task.h"
@@ -50,6 +51,8 @@ static fc_mission_item_t mission_staging[FC_MISSION_MAX_ITEMS];
 static uint32_t mission_staging_count;
 static uint32_t mission_staging_expected;
 static bool mission_start_requested;
+static fc_hover_t hover;            /* hover thrust (mass) estimate of this flight */
+static float hover_param;           /* MPC_THR_HOVER: where each flight starts */
 
 /* Latest state snapshot shared with the telemetry scheduler callbacks.      */
 typedef struct {
@@ -61,6 +64,18 @@ typedef struct {
     uint32_t guard_mode;
     uint32_t landed;
     uint32_t nav_state;
+    /* control chain of the last cycle, for the ground link (zero while not flying) */
+    float rate_sp[3];
+    float torque[3];
+    float thrust_norm;
+    float attitude_sp[4];
+    float yaw_rate_sp;
+    fc_position_setpoint_t trajectory;
+    uint32_t trajectory_valid;
+    uint32_t mission_cmd;
+    float mag_ut[3];
+    uint32_t mag_valid;
+    float gyro_bias_rad_s[3];
 } fc_telemetry_ctx_t;
 static fc_telemetry_ctx_t telemetry;
 
@@ -216,6 +231,67 @@ static void publish_status(void *ctx, uint32_t elapsed_us)
     FC_Orb_Publish(FC_ORB_VEHICLE_STATUS, &status);
 }
 
+/* setpoints, torque and estimator internals for the RF link (rf_link.c) */
+static void publish_control(void *ctx, uint32_t elapsed_us)
+{
+    fc_telemetry_ctx_t *t = (fc_telemetry_ctx_t *)ctx;
+    const uint64_t ts_us = (uint64_t)xTaskGetTickCount() * 1000U;
+    fc_orb_vehicle_local_position_t lp;
+    fc_orb_attitude_setpoint_t att_sp;
+    fc_orb_rates_setpoint_t rates_sp;
+    fc_orb_torque_setpoint_t torque_sp;
+    fc_orb_thrust_setpoint_t thrust_sp;
+    fc_orb_trajectory_setpoint_t traj;
+    fc_orb_estimator_status_t est;
+    (void)elapsed_us;
+
+    memset(&lp, 0, sizeof(lp));
+    lp.timestamp_us = ts_us;
+    memcpy(lp.pos_ned, t->estimator.pos_ned, sizeof(lp.pos_ned));
+    memcpy(lp.vel_ned, t->estimator.vel_ned, sizeof(lp.vel_ned));
+    lp.pos_valid = t->estimator.pos_valid;
+    FC_Orb_Publish(FC_ORB_VEHICLE_LOCAL_POSITION, &lp);
+
+    memset(&att_sp, 0, sizeof(att_sp));
+    att_sp.timestamp_us = ts_us;
+    memcpy(att_sp.q, t->attitude_sp, sizeof(att_sp.q));
+    att_sp.yaw_rate_sp = t->yaw_rate_sp;
+    FC_Orb_Publish(FC_ORB_VEHICLE_ATTITUDE_SETPOINT, &att_sp);
+
+    rates_sp.timestamp_us = ts_us;
+    rates_sp.roll_rate = t->rate_sp[0];
+    rates_sp.pitch_rate = t->rate_sp[1];
+    rates_sp.yaw_rate = t->rate_sp[2];
+    FC_Orb_Publish(FC_ORB_VEHICLE_RATES_SETPOINT, &rates_sp);
+
+    torque_sp.timestamp_us = ts_us;
+    torque_sp.x = t->torque[0];
+    torque_sp.y = t->torque[1];
+    torque_sp.z = t->torque[2];
+    FC_Orb_Publish(FC_ORB_VEHICLE_TORQUE_SETPOINT, &torque_sp);
+
+    thrust_sp.timestamp_us = ts_us;
+    thrust_sp.x = 0.0f;
+    thrust_sp.y = 0.0f;
+    thrust_sp.z = -t->thrust_norm;   /* PX4 convention: body FRD, up is -z */
+    FC_Orb_Publish(FC_ORB_VEHICLE_THRUST_SETPOINT, &thrust_sp);
+
+    memset(&traj, 0, sizeof(traj));
+    traj.timestamp_us = ts_us;
+    memcpy(traj.pos_ned, t->trajectory.position_ned, sizeof(traj.pos_ned));
+    memcpy(traj.vel_ned, t->trajectory.velocity_ned, sizeof(traj.vel_ned));
+    traj.valid = t->trajectory_valid;
+    traj.mission_cmd = t->mission_cmd;
+    FC_Orb_Publish(FC_ORB_TRAJECTORY_SETPOINT, &traj);
+
+    memset(&est, 0, sizeof(est));
+    est.timestamp_us = ts_us;
+    memcpy(est.gyro_bias_rad_s, t->gyro_bias_rad_s, sizeof(est.gyro_bias_rad_s));
+    memcpy(est.mag_ut, t->mag_ut, sizeof(est.mag_ut));
+    est.mag_valid = t->mag_valid;
+    FC_Orb_Publish(FC_ORB_ESTIMATOR_STATUS, &est);
+}
+
 static float absolute_difference(float a, float b)
 {
     return fabsf(a - b);
@@ -287,6 +363,8 @@ bool FC_Init(const imu_port_t *primary, const imu_port_t *secondary)
     FC_Param_Apply(&attitude_config, &rate_config, &position_config,
                    &land_config, &guard_config, &mixer_config,
                    &gps_config, &compass_config);
+    hover_param = position_config.hover_thrust;
+    FC_Hover_Init(&hover, hover_param);
     {
         int32_t fuse = 0;
         gps_fuse_enabled = (FC_Param_GetInt("GPS_FUSE", &fuse) && (fuse != 0)) ? 1U : 0U;
@@ -298,6 +376,7 @@ bool FC_Init(const imu_port_t *primary, const imu_port_t *secondary)
     FC_Sched_Add(&control_sched, 20000U, publish_attitude, &telemetry);
     FC_Sched_Add(&control_sched, 20000U, publish_actuators, &telemetry);
     FC_Sched_Add(&control_sched, 100000U, publish_status, &telemetry);
+    FC_Sched_Add(&control_sched, 20000U, publish_control, &telemetry);
     memset(&telemetry, 0, sizeof(telemetry));
     FC_Estimator_Init(&estimator_config, &estimator_state);
     FC_Land_Init(&land_config, &land_state);
@@ -552,7 +631,20 @@ void FC_Task(void *argument)
         }
         health.estimator_ready = true;
         telemetry.estimator = estimator_state;
+        memcpy(telemetry.mag_ut, corrected_sample.mag_ut, sizeof(telemetry.mag_ut));
+        telemetry.mag_valid = corrected_sample.mag_valid;
+        memcpy(telemetry.gyro_bias_rad_s, estimator_config.gyro_bias_rad_s, sizeof(telemetry.gyro_bias_rad_s));
+        /* cleared here, filled in again below only by a cycle that reaches the mixer */
+        memset(telemetry.rate_sp, 0, sizeof(telemetry.rate_sp));
+        memset(telemetry.torque, 0, sizeof(telemetry.torque));
+        telemetry.thrust_norm = 0.0f;
+        telemetry.trajectory_valid = 0U;
+        telemetry.mission_cmd = FC_Mission_Active(&mission) ? mission.items[mission.index].cmd : 0U;
         if (!setpoint.armed) {
+            /* weighed again each flight: the payload may have changed */
+            FC_Hover_Init(&hover, hover_param);
+            position_config.hover_thrust = hover_param;
+            land_config.thr_hover = hover_param;
             health.output_valid = false;
             ROS2_Motor_FlightDisarm();
             vTaskDelayUntil(&last_wake, period);
@@ -628,6 +720,22 @@ void FC_Task(void *argument)
             thrust_norm = fminf(fmaxf(thrust_norm, 0.0f), 1.0f);
             memcpy(attitude_sp, position_out.attitude_sp, sizeof(attitude_sp));
             yaw_rate_sp = position_out.yaw_rate_sp;
+            {
+                /* mass estimation: the loops output m/s^2 and thrust = acc * T_h / g,
+                 * so the hover feed-forward and the gains follow the mass via T_h */
+                float alt_m = -estimator_state.pos_ned[2];
+                float vz_up = -estimator_state.vel_ned[2];
+                float sp_alt = -position_setpoint.position_ned[2];
+                if (isfinite(sp_alt) && (sp_alt > alt_m + 0.3f) && (alt_m < 0.5f) && (vz_up < 0.1f)) {
+                    FC_Hover_TakeoffSearch(&hover, dt);  /* takeoff, heavier than MPC_THR_HOVER */
+                }
+                FC_Hover_Update(&hover, thrust_norm, vz_up, dt,
+                                (alt_m > 0.5f) && (health.land_landed == 0U));
+                position_config.hover_thrust = FC_Hover_Thrust(&hover);
+                land_config.thr_hover = position_config.hover_thrust;
+            }
+            telemetry.trajectory = position_setpoint;
+            telemetry.trajectory_valid = 1U;
         } else if (normal_flight) {
             setpoint_attitude_from_angles(setpoint.roll_rad, setpoint.pitch_rad,
                                           estimator_state.yaw_rad, attitude_sp);
@@ -683,6 +791,13 @@ void FC_Task(void *argument)
             torque.roll_torque = torque_axis[0];
             torque.pitch_torque = torque_axis[1];
             torque.yaw_torque = torque_axis[2];
+            if (ok) {
+                memcpy(telemetry.rate_sp, rate_sp, sizeof(telemetry.rate_sp));
+                memcpy(telemetry.torque, torque_axis, sizeof(telemetry.torque));
+                memcpy(telemetry.attitude_sp, attitude_sp, sizeof(telemetry.attitude_sp));
+                telemetry.yaw_rate_sp = yaw_rate_sp;
+                telemetry.thrust_norm = thrust_norm;
+            }
             ok = ok &&
                 FC_Mixer_Compute(&mixer_config, &torque, thrust_norm, true, &output);
             if (!ok) {

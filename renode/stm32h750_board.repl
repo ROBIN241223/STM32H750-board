@@ -4,6 +4,14 @@ using "platforms/cpus/stm32h743.repl"
 qspiFlash: Memory.MappedMemory @ sysbus 0x90000000
     size: 0x800000  // 8MB
 
+// W25Q64 chip behind the QUADSPI controller (JEDEC EF 40 17), so register-level
+// QSPI code (bootloader, OTA) sees a real flash instead of a null device.
+w25q64: SPI.GenericSpiFlash @ qspi
+    underlyingMemory: qspiFlash
+    manufacturerId: 0xEF
+    memoryType: 0x40
+    capacityCode: 0x17
+
 // The H750 system initialization touches an AXI matrix register at 0x51008108.
 // Renode's H743 platform only tags this address range, so provide a harmless
 // register window to let the boot code continue in the H750 model.

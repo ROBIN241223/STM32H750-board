@@ -35,7 +35,23 @@ for arg in "$@"; do
 done
 
 if [ "${GUI}" -eq 1 ]; then
-  exec gz sim --force-version 10 -r "${WORLD_PATH}"
+  # GZ_QGC_AUTO=0: GUI only, e.g. when driving px4_x500.py by hand (one controller per Gazebo)
+  if [ "${GZ_QGC_AUTO:-1}" != "1" ]; then
+    exec gz sim --force-version 10 -r "${WORLD_PATH}"
+  fi
+  gz sim --force-version 10 -r "${WORLD_PATH}" &
+  GZ_PID=$!
+  QGC_PID=
+  trap 'kill ${QGC_PID} ${GZ_PID} 2>/dev/null || true' EXIT
+  # the controller subscribes to the world's pose topic, so start it once the server publishes it
+  until gz topic -l 2>/dev/null | grep -qx '/world/quadcopter_world/pose/info'; do
+    kill -0 "${GZ_PID}" 2>/dev/null || exit 1
+    sleep 1
+  done
+  bash "${PROJECT_DIR}/run_qgc_sitl.sh" &
+  QGC_PID=$!
+  wait "${GZ_PID}"
+  exit $?
 fi
 
 exec gz sim --force-version 10 -s -r "${WORLD_PATH}" "$@"

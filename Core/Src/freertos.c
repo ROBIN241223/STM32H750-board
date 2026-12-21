@@ -31,7 +31,7 @@
 /* USER CODE BEGIN PD */
 
 /* Task stack sizes (in words, multiply by 4 for bytes) */
-#define TASK_STACK_SENSOR        (256)
+#define TASK_STACK_SENSOR        (512)   /* 256 left 11 words free on the bench board */
 #define TASK_STACK_MOTOR         (256)
 #define TASK_STACK_FDCAN         (256)
 #define TASK_STACK_SDLOG         (512)
@@ -68,6 +68,7 @@ static imu_port_t imu1_port;
 /* USER CODE BEGIN FunctionPrototypes */
 static void ROS2_Comm_Task(void *argument);
 static void System_Heartbeat_Task(void *argument);
+static void Health_Report(void);
 /* USER CODE END FunctionPrototypes */
 
 /* Private application code --------------------------------------------------*/
@@ -85,6 +86,92 @@ static void ROS2_Comm_Task(void *argument)
         ROS2_Comm_Process();
         vTaskDelay(pdMS_TO_TICKS(5));  /* ~200Hz processing rate */
     }
+}
+
+extern ADC_HandleTypeDef hadc3;
+extern FDCAN_HandleTypeDef hfdcan2;
+extern I2C_HandleTypeDef hi2c1;
+extern QSPI_HandleTypeDef hqspi;
+extern SD_HandleTypeDef hsd1;
+extern SPI_HandleTypeDef hspi1, hspi2, hspi4;
+extern TIM_HandleTypeDef htim2;
+extern UART_HandleTypeDef huart1, huart2, huart3, huart4, huart7;
+
+/**
+ * @brief Print a board health report on the debug UART (any key on USART1 triggers it)
+ */
+static void Health_Report(void)
+{
+    static TaskStatus_t tasks[16];   /* static: keeps it off the heartbeat stack */
+    static const char state_ch[] = "XRBSDI";  /* running, ready, blocked, suspended, deleted, invalid */
+    uint32_t rsr = RCC->RSR;
+    RCC->RSR |= RCC_RSR_RMVF;  /* clear, so the next report shows only the next reset's cause */
+
+    DEBUG_INFO("===== HEALTH =====");
+    DEBUG_INFO("uptime %lu ms, core %lu MHz, VTOR 0x%08lX",
+               (unsigned long)osKernelGetTickCount(),
+               (unsigned long)(SystemCoreClock / 1000000U), (unsigned long)SCB->VTOR);
+    DEBUG_INFO("reset: %s%s%s%s%s%s%s(RSR 0x%08lX)",
+               (rsr & RCC_RSR_PORRSTF)  ? "POR "  : "",
+               (rsr & RCC_RSR_BORRSTF)  ? "BOR "  : "",
+               (rsr & RCC_RSR_PINRSTF)  ? "PIN "  : "",
+               (rsr & RCC_RSR_SFTRSTF)  ? "SOFT " : "",
+               (rsr & RCC_RSR_IWDG1RSTF)? "IWDG " : "",
+               (rsr & RCC_RSR_WWDG1RSTF)? "WWDG " : "",
+               (rsr & RCC_RSR_LPWRRSTF) ? "LPWR " : "",
+               (unsigned long)rsr);
+    DEBUG_INFO("heap free %lu, min ever %lu bytes",
+               (unsigned long)xPortGetFreeHeapSize(),
+               (unsigned long)xPortGetMinimumEverFreeHeapSize());
+
+    UBaseType_t n = uxTaskGetSystemState(tasks, 16, NULL);
+    for (UBaseType_t i = 0; i < n; i++) {
+        DEBUG_INFO("task %-10s %c prio %2lu stack free %4lu words%s",
+                   tasks[i].pcTaskName,
+                   state_ch[tasks[i].eCurrentState <= eInvalid ? tasks[i].eCurrentState : eInvalid],
+                   (unsigned long)tasks[i].uxCurrentPriority,
+                   (unsigned long)tasks[i].usStackHighWaterMark,
+                   tasks[i].usStackHighWaterMark < 32 ? "  <-- LOW" : "");
+    }
+
+    /* HAL state 0 = RESET (never initialised); error code != 0 = peripheral reported a fault */
+#define PERIPH(name, h, st) DEBUG_INFO("%-7s state 0x%02lX err 0x%08lX", name, \
+                                       (unsigned long)(h).st, (unsigned long)(h).ErrorCode)
+    PERIPH("USART1", huart1, gState);
+    PERIPH("USART2", huart2, gState);
+    PERIPH("USART3", huart3, gState);
+    PERIPH("UART4",  huart4, gState);
+    PERIPH("UART7",  huart7, gState);
+    PERIPH("SPI1",   hspi1,  State);
+    PERIPH("SPI2",   hspi2,  State);
+    PERIPH("SPI4",   hspi4,  State);
+    PERIPH("I2C1",   hi2c1,  State);
+    PERIPH("ADC3",   hadc3,  State);
+    PERIPH("FDCAN2", hfdcan2, State);
+    PERIPH("SDMMC1", hsd1,   State);
+    PERIPH("QSPI",   hqspi,  State);
+#undef PERIPH
+    DEBUG_INFO("TIM2    state 0x%02lX", (unsigned long)htim2.State);
+    /* FSIZE set by the bootloader from the flash's JEDEC capacity byte; size = 2^(FSIZE+1) */
+    uint32_t fsize = (QUADSPI->DCR & QUADSPI_DCR_FSIZE) >> QUADSPI_DCR_FSIZE_Pos;
+    DEBUG_INFO("QSPI flash %lu KB (DCR FSIZE %lu)", (unsigned long)((1UL << (fsize + 1)) >> 10),
+               (unsigned long)fsize);
+
+    const fc_health_t *fc = FC_GetHealth();
+    DEBUG_INFO("FC imu %d est %d dual_imu %d out %d faults 0x%08lX guard %lu",
+               fc->imu_ready, fc->estimator_ready, fc->dual_imu_consistent,
+               fc->output_valid, (unsigned long)fc->fault_flags, (unsigned long)fc->guard_mode);
+
+    const motor_state_t *m = ROS2_Motor_GetState();
+    DEBUG_INFO("motor armed %d failsafe %d pwm %u %u %u %u",
+               m->armed, m->failsafe, m->pwm_us[0], m->pwm_us[1], m->pwm_us[2], m->pwm_us[3]);
+
+    uint32_t sd_bytes, sd_recs, sd_errs;
+    SD_Logger_Stats(&sd_bytes, &sd_recs, &sd_errs);
+    DEBUG_INFO("SD active %d, %lu bytes, %lu records, %lu errors", SD_Logger_IsActive(),
+               (unsigned long)sd_bytes, (unsigned long)sd_recs, (unsigned long)sd_errs);
+    DEBUG_INFO("OTA state %d", (int)OTA_GetState());
+    DEBUG_INFO("===== END =====");
 }
 
 /**
@@ -111,6 +198,13 @@ static void System_Heartbeat_Task(void *argument)
 
         /* Send heartbeat to ROS2 */
         ROS2_SendStatus(uptime, free_heap, bank);
+
+        /* Any byte received on the debug UART asks for a health report */
+        if (Debug_Available() > 0) {
+            uint8_t junk[32];
+            while (Debug_Receive(junk, sizeof(junk)) > 0) {}
+            Health_Report();
+        }
 
         vTaskDelay(pdMS_TO_TICKS(HEARTBEAT_INTERVAL_MS));
     }

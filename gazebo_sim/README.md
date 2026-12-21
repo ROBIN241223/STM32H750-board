@@ -59,7 +59,10 @@ bash /home/duc/Documents/STM32H750-board/gazebo_sim/run_gazebo_gui.sh
 
 ### QGroundControl without the Raspberry Pi
 
-For a temporary workstation-only connection, run the helper after Gazebo is open:
+The GUI wrappers (`run_gazebo.sh -g`, `run_gazebo_gui.sh`) start the QGC controller
+below automatically once the world is up, and stop it when Gazebo closes; set
+`GZ_QGC_AUTO=0` to open only the GUI (e.g. to run `px4_x500.py` by hand). To start it
+separately, run the helper after Gazebo is open:
 
 ```bash
 bash /home/duc/Documents/STM32H750-board/gazebo_sim/run_qgc_sitl.sh          # position from Gazebo (GPS)
@@ -107,6 +110,13 @@ directory and does not require Fuel.
 The launch starts Gazebo, the ROS-Gazebo bridge, and the motor adapter. It does not start
 `stm32_bridge`, because that node requires a real serial device. Note that the launch path
 still targets the old `quadcopter` topic names — see "Known issue" at the end of this file.
+
+## drone-rf-tuner link
+
+`controller/px4_x500.py` also plays the FC's RF link (`Core/Inc/fc_rftlm.h`) on a pseudo-terminal,
+linked at `$XDG_RUNTIME_DIR/$GZ_PARTITION.pty`; `rf_tuner --watch` on that path shows the drone
+live and its rate PID **Send** changes the C rate loop's gains in flight. `GZ_RFTLM=0` turns it off.
+`GZ_SYSID=0.1 GZ_LOG_HZ=1000` adds torque doublets for `drone-rf-tuner/tools/gazebo_sysid.py`.
 
 ## Obstacle avoidance
 

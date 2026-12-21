@@ -3,10 +3,10 @@
  * @brief OTA firmware update module via QSPI Flash (W25Q64)
  *
  * Flash Layout (8MB W25Q64):
- *   0x000000 - 0x003FFF : Config/Status (16KB)
- *   0x004000 - 0x0FBFFF : App A - current firmware (1008KB)
- *   0x0FC000 - 0x1F7FFF : App B - OTA target firmware (1008KB)
- *   0x1F8000 - 0x1FFFFF : Bootloader metadata (32KB)
+ *   0x000000 - 0x0FBFFF : App A - current firmware (1008KB), linked at 0x90000000
+ *   0x0FC000 - 0x0FFFFF : Config/Status (16KB), after App A so a config write never erases it
+ *   0x100000 - 0x1FBFFF : App B - OTA target firmware (1008KB)
+ *   0x1FC000 - 0x1FFFFF : Bootloader metadata (16KB)
  *   0x200000 - 0x7FFFFF : Reserved
  */
 
@@ -25,17 +25,17 @@
 
 #define OTA_QSPI_FLASH_SIZE        (8 * 1024 * 1024)   /* 8MB W25Q64 */
 
-#define OTA_ADDR_CONFIG            0x000000
+#define OTA_ADDR_CONFIG            0x0FC000
 #define OTA_SIZE_CONFIG            (16 * 1024)          /* 16KB */
 
-#define OTA_ADDR_APP_A             0x004000
+#define OTA_ADDR_APP_A             0x000000
 #define OTA_SIZE_APP_A             (1008 * 1024)        /* 1008KB */
 
-#define OTA_ADDR_APP_B             0x0FC000
+#define OTA_ADDR_APP_B             0x100000
 #define OTA_SIZE_APP_B             (1008 * 1024)        /* 1008KB */
 
-#define OTA_ADDR_BOOT_META         0x1F8000
-#define OTA_SIZE_BOOT_META         (32 * 1024)          /* 32KB */
+#define OTA_ADDR_BOOT_META         0x1FC000
+#define OTA_SIZE_BOOT_META         (16 * 1024)          /* 16KB */
 
 #define OTA_CHUNK_SIZE             256                   /* W25Q64 page size */
 #define OTA_ERASE_SECTOR_SIZE      4096                  /* W25Q64 sector size */

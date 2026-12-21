@@ -663,7 +663,7 @@ float FC_Planner_GoalCost(float n, float e)
 #define HA_W_SWITCH  0.3f    /* changing curvature */
 #define HA_W_SPOT    1.5f    /* one 45 deg turn on the spot */
 #define HA_GOAL_TOL  0.75f
-#define HA_SIMPLIFY  0.3f    /* max deviation of the output polyline from the path (m) */
+#define HA_SIMPLIFY  0.6f    /* max deviation of the output polyline from the path (m); chords stay out of the margin (los_free), and fewer, longer legs are rounded faster */
 #define HA_PATH_MAX  512     /* points of the raw path (1 m apart) */
 #define PI_F         3.14159265f
 

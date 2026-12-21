@@ -27,6 +27,8 @@ typedef enum {
     FC_ORB_VEHICLE_STATUS,         /* fc_orb_vehicle_status_t      */
     FC_ORB_ACTUATOR_OUTPUTS,       /* fc_motor_output_t            */
     FC_ORB_SENSOR_GPS,             /* fc_orb_sensor_gps_t          */
+    FC_ORB_TRAJECTORY_SETPOINT,    /* fc_orb_trajectory_setpoint_t */
+    FC_ORB_ESTIMATOR_STATUS,       /* fc_orb_estimator_status_t    */
     FC_ORB_TOPIC_COUNT
 } fc_orb_id_t;
 
@@ -106,6 +108,23 @@ typedef struct {
     uint32_t fix_type;
     uint32_t pos_valid;
 } fc_orb_sensor_gps_t;
+
+/* Position/velocity the position controller is tracking (PX4 trajectory_setpoint). */
+typedef struct {
+    uint64_t timestamp_us;
+    float pos_ned[3];
+    float vel_ned[3];
+    uint32_t valid;        /* 0: not in position mode, no setpoint */
+    uint32_t mission_cmd;  /* MAV_CMD of the mission item flown, 0 = none */
+} fc_orb_trajectory_setpoint_t;
+
+/* Estimator internals worth watching from the ground (PX4 estimator_status subset). */
+typedef struct {
+    uint64_t timestamp_us;
+    float gyro_bias_rad_s[3];
+    float mag_ut[3];
+    uint32_t mag_valid;
+} fc_orb_estimator_status_t;
 
 #ifdef __cplusplus
 extern "C" {

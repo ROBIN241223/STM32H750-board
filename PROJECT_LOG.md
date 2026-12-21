@@ -2460,3 +2460,75 @@ cần nhận dạng từ log bay thật.
 ### Chưa xác định
 - Chưa chạy trên phần cứng thật: dây SPI4/CE, nRF24 thật, ESP32 (máy không có toolchain ESP32, chỉ kiểm tra cú pháp với header giả).
 - Mâu thuẫn schematic (UART/USART3) với xác nhận của người dùng (SPI4) — cần đo lại trên board.
+
+## Nhật ký phiên 15/12/2026 — Bring-up WeAct MiniSTM32H750: UART debug câm
+
+### Nguyên nhân (tìm bằng Renode chạy đúng ELF bootloader + app, không dùng bản RENODE_SIMULATION)
+- Bootloader định nghĩa `QUADSPI_BASE 0xA0001000` (địa chỉ của STM32F7) thay vì 0x52005000 → QSPI
+  không bao giờ được cấu hình, nhảy vào 0x90000000 chưa map → HardFault/lockup. Kèm theo: không
+  cấu hình chân GPIO QSPI, FMODE/DMODE sai bit, DLR không trừ 1, MPU vùng QSPI AP=000 (cấm truy cập).
+- Bootloader ép xung (480 MHz ở VOS1, HCLK 480 MHz) và để PLL1 Q=2 ≠ app Q=15 → `HAL_RCC_OscConfig`
+  lỗi → `Error_Handler` trước khi USART1 init; `__disable_irq()` trước khi nhảy không bật lại.
+- App gọi `MX_QUADSPI_Init` khi đang XIP; USART1 bật RTS/CTS trên PA11/PA12 (USB của WeAct);
+  thiếu thẻ SD → `Error_Handler`.
+
+### Đã sửa
+- Bootloader viết lại phần QSPI bằng CMSIS (`QUADSPI->`), chạy HSI 64 MHz, prescaler /6, không MPU,
+  bật lại IRQ trước khi nhảy, in log ra USART1 (PA9): `[BOOT] start / QSPI JEDEC / jump`.
+- App: bỏ qua `MX_QUADSPI_Init` khi đang memory-mapped (USER CODE), USART1 không flow control,
+  SD init lỗi không còn fatal (dòng generated — CubeMX sẽ ghi đè).
+- Bố cục QSPI mới: App A 0x000000 (link 0x90000000), config OTA 0x0FC000, App B 0x100000,
+  meta 0x1FC000.
+- `renode/stm32h750_board.repl`: gắn W25Q64 (GenericSpiFlash, JEDEC EF4017) vào `qspi`.
+- `tools/openocd/weact_h750_qspi.cfg`: cấu hình stmqspi (probe trên board trả JEDEC 00 — chưa rõ).
+
+### Đã kiểm chứng
+- Renode: bootloader đọc JEDEC 0xEF4017, nhảy 0x90000000, app in đầy đủ log debug qua USART1.
+
+### Chưa kiểm chứng
+- Chưa thấy log trên board thật với bootloader mới. `.ioc` chưa sửa (RTS/CTS USART1).
+- OTA: `OTA_Init` không đọc được JEDEC khi đang XIP (HAL báo BUSY) → OTA tắt; ghi QSPI khi đang
+  chạy từ QSPI cần code chạy từ RAM.
+
+## Nhật ký phiên 21–22/12/2026 — 216 chuyến bay Gazebo tự động, cải thiện né vật cản, cân khối lượng
+
+### Log đã lưu (thư mục `gazebo_sim/logs/`, git bỏ qua, ~241 MB)
+- `batch/NNN-plan/`: mỗi chuyến có `flight.csv` (log điều khiển + sự kiện), `controller.log`,
+  `gcs.log` (MAVLink phía GCS), `gz.log` (Gazebo), `result.txt`.
+- `batch/run-AAA-BBB.log`: kết quả từng đợt 20 chuyến.
+- `batch/summary-all.csv|txt`: điểm mượt của cả 217 chuyến (`tools/flight_smoothness.py`).
+- `batch/gauntlet-scores.txt`: chấm 10 bài test của mission gauntlet (`tools/gauntlet_score.py`).
+- `qgc/*.tlog`: telemetry QGC (bản chép từ `~/Documents/QGroundControl/Telemetry`).
+
+### Đã làm
+- `batch_fly.py`: bay N chuyến song song (Gazebo headless, slot 0 có GUI + chuyển tiếp UDP cho QGC 14550),
+  `--slot-offset` để chạy cạnh đợt khác. `run_gazebo.sh -g` tự mở QGC controller.
+- Hạ cánh: không cắt motor ở z ≤ 0,12 m nữa (rơi tự do 13 cm); chạm đất → giảm ga dần 2 s → tắt sau 5 s.
+- `fc_hover.c` (mới, vào firmware + sim): Kalman ước lượng hover thrust (khối lượng), tăng dần ga khi
+  cất cánh mà chưa nhấc lên. Drone nặng +20 % trước không cất cánh được, giờ bay bình thường; sai số độ
+  cao 0,15 → 0,02 m. Không scale gain rate theo khối lượng (phụ thuộc J, không phải m).
+- Navigator: khúc cua tăng tốc lại tới tốc độ cua sau khi chờ (trước bò 0,3 m/s); tiếp cận vòng LOITER
+  không nhanh hơn tốc độ vòng (lấn vào tháp 1 m).
+- Avoid: bỏ phanh "theo tuyến" (v6, gây đâm tòa nhà chuyến 143); lề hẹp 1,0 → 0,5 m để qua khe/cửa ≥ 2,5 m.
+- Mission mới: `slalom.plan`, `gauntlet.plan` (10 bài test toàn bản đồ, xem `make_plan.py`).
+- Test C mới: hover estimator, corner resume, route-turn (plant trễ 0,45 s), cửa 3 m, loiter approach.
+
+### Kết quả (stall = thời gian khựng < 1 m/s mỗi chuyến)
+- Đợt 1 (3 m/s) stall 6,3 s → đợt 8 3,9 s, tốc độ cua 1,79 → 2,99 m/s; đợt 10 (slalom) 5,9 s.
+- Gauntlet (9 chuyến, bản chưa có sửa loiter): trung bình 7,8/10 bài; khoảng cách nhỏ nhất 0,19 m (chuyến 204).
+
+### Hoàn tất 300 chuyến (22/12/2026)
+- 215–300 bay lại sau khi đợt 11 bị dừng: 85/86 hạ cánh. Tổng 300 chuyến: 295 hạ cánh.
+- Sửa thêm (từ chuyến 254): điểm tham chiếu phanh theo quãng còn lại của chính drone, trừ quãng trôi
+  do trễ 0,45 s (`FC_MISSION_STOP_LAG_S`), sàn 0,3 m/s. Vòng quanh tháp: lấn vào 1 m → 0,2 m.
+- Gauntlet 215–252 (bản cũ): 8,9/10 bài, vòng tháp đạt 0/20. 254–300 (bản mới): 9,8/10 bài,
+  22/24 chuyến 10/10, vòng tháp đạt 23/24, khựng 15,7 → 9,7 s, tốc độ cua 2,34 → 2,49 m/s.
+- Chuyến 300 (gauntlet): 10/10 bài, cách vật cản nhỏ nhất 0,78 m, tốc độ cua 2,60 m/s, khựng 7,9 s / 250 s.
+- `batch/gauntlet-scores-254-300.txt`: điểm các chuyến gauntlet bản mới.
+
+### Còn lại / chưa kiểm chứng
+- Chuyến 275 đâm ngọn cây khi leo ra khỏi rừng (z ≈ 3,9 m, cây cao 4 m, 4,3 m/s): vật thấp hơn mặt
+  phẳng lidar một chút thì không thấy; cần giảm tốc khi leo qua dải độ cao của vật vừa thấy.
+- Chuyến 280: qua khe 2 cột cách 0,44 m (< 0,5 m).
+- Constrain vẫn có thể ra lệnh tốc độ cao hơn điểm tham chiếu; chưa có phát hiện va chạm → tắt motor.
+- Firmware mới chỉ build, chưa bay board thật.

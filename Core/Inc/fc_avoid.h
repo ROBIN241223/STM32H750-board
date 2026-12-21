@@ -74,6 +74,8 @@ typedef struct {
     float cp_v_allow;       /* last allowed speed along the motion (m/s), -1 = not limited */
     float floor_alt;        /* lowest allowed altitude over what is below (NAN: ground / none) */
     float floor_hold_s;     /* how long the mission has wanted to go below it */
+    float stuck_s;          /* how long the collision prevention has held the vehicle still */
+    uint32_t stuck_replans; /* re-plans forced by that since the vehicle last moved */
 } fc_avoid_t;
 
 /* Repulsion: obstacles closer than FC_AVOID_REPEL_R_M push the position
@@ -87,16 +89,21 @@ typedef struct {
 #define FC_AVOID_REPEL_K       1.0f
 #define FC_AVOID_REPEL_MAX_M   1.2f
 #define FC_AVOID_REPEL_W_RAD_S 2.5f
-#define FC_AVOID_NARROW_INFLATE_M 1.0f   /* margin tried when the nominal one finds no route */
+#define FC_AVOID_NARROW_INFLATE_M 0.5f   /* margin tried when the nominal one finds no route: one 0.5 m cell, so a 2.5 m door stays open
+                                            * even when the lidar marks its edge cells inside it (1.0 m needed 3.5 m) */
 #define FC_AVOID_NARROW_GAIN      1.4f   /* ...or when its route is this much longer (+3 m) */
 #define FC_AVOID_REPLAN_HOLDOFF_S 0.4f   /* minimum time between two re-plans */
 #define FC_AVOID_MPC_PERIOD_S     1.0f   /* the MPC route is re-solved this often */
 #define FC_AVOID_MPC_FINAL_M      2.0f   /* closer than this: straight in, no more re-solves */
 #define FC_AVOID_EXPLORE_GAIN_M   1.0f   /* an explore point must be this much closer to the goal */
 #define FC_AVOID_EXPLORE_HOLD_S   0.5f   /* stop this long on an explore point */
-#define FC_AVOID_TIGHT_IN_M       1.5f   /* clearance (to cell centres) below this: speed capped ... */
-#define FC_AVOID_TIGHT_OUT_M      1.75f  /* ... until it is above this again */
-#define FC_AVOID_TIGHT_LOOK_S     1.5f   /* look-ahead along the velocity (s) */
+#define FC_AVOID_TIGHT_IN_M       1.25f  /* clearance (to cell centres) at or below this (a gap of 2.5 m or less): FC_MISSION_SLOW_SPEED ... */
+#define FC_AVOID_TIGHT_OUT_M      1.6f   /* ... rising linearly to FC_AVOID_TIGHT_VMAX here, no cap above */
+#define FC_AVOID_TIGHT_VMAX       6.0f   /* above any cruise speed: no step where the cap ends */
+#define FC_AVOID_STUCK_V          0.3f   /* held below this (allowed and actual speed) ... */
+#define FC_AVOID_STUCK_S          2.5f   /* ... this long while the route looks clear: re-plan */
+#define FC_AVOID_STUCK_MAX        3U     /* forced re-plans that do not get it moving: ask the GCS */
+#define FC_AVOID_TIGHT_LOOK_S     1.5f   /* look-ahead along the route (s at the current speed) */
 /* Flight levels for dead ends. The lidar scans one horizontal plane, so the
  * map holds what was seen at the altitudes flown through: it is cleared when
  * the vehicle leaves a band of FC_AVOID_MAP_BAND_M around the altitude it was

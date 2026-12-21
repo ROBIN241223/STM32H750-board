@@ -219,6 +219,10 @@ while True:
         print('COMMAND_ACK cmd %d result %d' % (msg.command, msg.result), flush=True)
     elif k == 'STATUSTEXT':
         print('STATUSTEXT [%d] %s' % (msg.severity, msg.text), flush=True)
+        if 'landed and disarmed' in msg.text:
+            # a one-shot controller (GZ_LOG set) exits right after this, before a disarmed HEARTBEAT
+            print('vehicle disarmed -> done', flush=True)
+            break
         if msg.text.startswith('Chon:') and decisions and decide_at is None:
             decide_at = time.time() + 3.0     # operator reads the question
     elif k == 'GLOBAL_POSITION_INT' and time.time() - last_pr > 2:

@@ -35,6 +35,12 @@ static uint32_t topic_size(fc_orb_id_t id)
         return (uint32_t)sizeof(fc_orb_vehicle_status_t);
     case FC_ORB_ACTUATOR_OUTPUTS:
         return (uint32_t)sizeof(fc_motor_output_t);
+    case FC_ORB_SENSOR_GPS:   /* was missing: every GPS publish was refused */
+        return (uint32_t)sizeof(fc_orb_sensor_gps_t);
+    case FC_ORB_TRAJECTORY_SETPOINT:
+        return (uint32_t)sizeof(fc_orb_trajectory_setpoint_t);
+    case FC_ORB_ESTIMATOR_STATUS:
+        return (uint32_t)sizeof(fc_orb_estimator_status_t);
     default:
         return 0U;
     }

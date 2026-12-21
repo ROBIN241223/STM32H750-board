@@ -572,6 +572,15 @@ static void MX_QUADSPI_Init(void)
 {
 
   /* USER CODE BEGIN QUADSPI_Init 0 */
+  if ((QUADSPI->CCR & QUADSPI_CCR_FMODE) == QUADSPI_CCR_FMODE)
+  {
+    /* We execute from QSPI (bootloader left it memory-mapped): HAL_QSPI_Init would wait
+     * for BUSY to clear, time out and hang in Error_Handler. Adopt the running setup. */
+    hqspi.Instance = QUADSPI;
+    hqspi.Timeout = HAL_QSPI_TIMEOUT_DEFAULT_VALUE;
+    hqspi.State = HAL_QSPI_STATE_BUSY_MEM_MAPPED;
+    return;
+  }
 
   /* USER CODE END QUADSPI_Init 0 */
 
@@ -712,7 +721,7 @@ static void MX_SDMMC1_SD_Init(void)
   hsd1.Init.ClockDiv = 5;
   if (HAL_SD_Init(&hsd1) != HAL_OK)
   {
-    Error_Handler();
+    /* no card is not fatal: sd_logger retries HAL_SD_Init later */
   }
   /* USER CODE BEGIN SDMMC1_Init 2 */
 
@@ -1074,7 +1083,7 @@ static void MX_USART1_UART_Init(void)
   huart1.Init.StopBits = UART_STOPBITS_1;
   huart1.Init.Parity = UART_PARITY_NONE;
   huart1.Init.Mode = UART_MODE_TX_RX;
-  huart1.Init.HwFlowCtl = UART_HWCONTROL_RTS_CTS;
+  huart1.Init.HwFlowCtl = UART_HWCONTROL_NONE;
   huart1.Init.OverSampling = UART_OVERSAMPLING_16;
   huart1.Init.OneBitSampling = UART_ONE_BIT_SAMPLE_DISABLE;
   huart1.Init.ClockPrescaler = UART_PRESCALER_DIV1;

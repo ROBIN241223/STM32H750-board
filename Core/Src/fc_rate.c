@@ -106,11 +106,12 @@ bool FC_RateControl_Update(fc_rate_config_t *config, const float rate_sp[3],
             config->rate_int[i] -
             config->gain_rate_k[i] * config->gain_rate_d[i] * angular_accel[i] +
             config->gain_rate_k[i] * config->gain_rate_ff[i] * rate_sp[i];
-        if ((config->yaw_lpf_enabled != 0U) && (config->yaw_tq_cutoff > 0.0f)) {
-            config->yaw_tq_lpf += (1.0f - expf(-TWO_PI_RATE * config->yaw_tq_cutoff * dt_rate)) *
-                (torque[2] - config->yaw_tq_lpf);
-            torque[2] = config->yaw_tq_lpf;
-        }
+    }
+    /* once per update, after torque[2] is computed (inside the loop it ran 3x, the first on a stale value) */
+    if ((config->yaw_lpf_enabled != 0U) && (config->yaw_tq_cutoff > 0.0f)) {
+        config->yaw_tq_lpf += (1.0f - expf(-TWO_PI_RATE * config->yaw_tq_cutoff * dt_rate)) *
+            (torque[2] - config->yaw_tq_lpf);
+        torque[2] = config->yaw_tq_lpf;
     }
 
     return isfinite(torque[0]) && isfinite(torque[1]) && isfinite(torque[2]);

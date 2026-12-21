@@ -55,6 +55,7 @@ Core/Src/fc_sched.c \
 Core/Src/fc_orb.c \
 Core/Src/fc_param.c \
 Core/Src/fc_mission.c \
+Core/Src/fc_hover.c \
 Core/Src/fc_planner.c \
 Core/Src/fc_slam.c \
 Core/Src/fc_avoid.c \

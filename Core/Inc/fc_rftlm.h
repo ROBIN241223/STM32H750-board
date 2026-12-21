@@ -20,6 +20,16 @@
  *   FC -> PC  RFTLM_DEVICES  total u8, count u8, count x {bus, addr, id, kind} (fc_devscan.h), max 7
  *   FC -> PC  RFTLM_NRFCFG   valid u8, freq_mhz u16, rate_kbps u16, baud u32, rx_addr[5], tx_addr[5]
  *   PC -> FC  RFTLM_GET_DEVICES (empty) -> FC rescans (if disarmed) and sends DEVICES + NRFCFG
+ *   FC -> PC  RFTLM_STATE    16 x i16: body rate[3] and rate setpoint[3] (0.1 deg/s, FRD),
+ *                            torque cmd[3] and thrust (1e-4, normalized), pos NED[3] (cm),
+ *                            vel NED[3] (cm/s). Sent by the Gazebo SIL (px4_x500.py) today.
+ *   FC -> PC  RFTLM_SETPOINT 9 x i16: attitude setpoint roll/pitch/yaw (0.01 deg), position setpoint
+ *                            NED[3] (cm), velocity setpoint NED[3] (cm/s); mode u8 (MAV_CMD of the
+ *                            mission item flown, 0 = none), guard u8 (0 normal, 1 stabilize, 2 recover)
+ *   FC -> PC  RFTLM_SENSORS  accel[3] (0.01 m/s^2), mag[3] (0.1 uT), gyro bias[3] (0.01 deg/s) i16;
+ *                            battery u16 (mV), current i16 (0.01 A); GPS sats u8, fix u8, hdop u8 (0.1);
+ *                            estimator yaw error i16 (0.01 deg), position error u16 (cm) against a
+ *                            reference (simulation truth). Not available: i16 -32768, u16/u8 all ones.
  */
 #ifndef FC_RFTLM_H
 #define FC_RFTLM_H
@@ -47,12 +57,18 @@ extern "C" {
 #define RFTLM_DEVICES 0x04U
 #define RFTLM_NRFCFG 0x05U
 #define RFTLM_GET_DEVICES 0x12U
+#define RFTLM_STATE 0x06U
+#define RFTLM_SETPOINT 0x07U
+#define RFTLM_SENSORS 0x08U
 #define RFTLM_MAX_DEVICES 6U   /* 2 + 6*4 + 6 = 32 bytes: every frame fits one nRF24 packet */
 #define RFTLM_NRFCFG_LEN 19U
 
 #define RFTLM_TLM_LEN 21U
 #define RFTLM_PID_LEN 13U
 #define RFTLM_ACK_LEN 3U
+#define RFTLM_STATE_LEN 32U
+#define RFTLM_SETPOINT_LEN 20U
+#define RFTLM_SENSORS_LEN 29U
 
 #define RFTLM_ACK_OK 0U
 #define RFTLM_ACK_BAD_VALUE 1U  /* NaN/inf or outside [0, RFTLM_GAIN_MAX] */
@@ -73,6 +89,37 @@ typedef struct {
     float yaw_deg;
     uint8_t flags;
 } rftlm_tlm_t;
+
+typedef struct {
+    float rate_deg_s[3];
+    float rate_sp_deg_s[3];
+    float torque[3];
+    float thrust;
+    float pos_ned_m[3];
+    float vel_ned_mps[3];
+} rftlm_state_t;
+
+typedef struct {
+    float att_sp_deg[3];
+    float pos_sp_ned_m[3];
+    float vel_sp_ned_mps[3];
+    uint8_t mode;
+    uint8_t guard;
+} rftlm_setpoint_t;
+
+/* NAN (or 255 for the u8 fields) = not available on this vehicle */
+typedef struct {
+    float accel_mps2[3];
+    float mag_ut[3];
+    float gyro_bias_deg_s[3];
+    float battery_v;
+    float current_a;
+    uint8_t gps_sats;
+    uint8_t gps_fix;      /* 0 none, 2 2D, 3 3D */
+    float gps_hdop;
+    float est_yaw_err_deg;
+    float est_pos_err_m;
+} rftlm_sensors_t;
 
 typedef struct {
     uint8_t axis;
@@ -106,6 +153,9 @@ uint16_t RFTLM_Crc16(const uint8_t *data, size_t len, uint16_t crc);
 size_t RFTLM_EncodeTlm(const rftlm_tlm_t *tlm, uint8_t *out);
 size_t RFTLM_EncodePid(uint8_t type, const rftlm_pid_t *pid, uint8_t *out); /* RFTLM_PID or RFTLM_SET_PID */
 size_t RFTLM_EncodeAck(const rftlm_ack_t *ack, uint8_t *out);
+size_t RFTLM_EncodeState(const rftlm_state_t *st, uint8_t *out);
+size_t RFTLM_EncodeSetpoint(const rftlm_setpoint_t *sp, uint8_t *out);
+size_t RFTLM_EncodeSensors(const rftlm_sensors_t *sn, uint8_t *out);
 size_t RFTLM_EncodeGetPid(uint8_t *out);
 size_t RFTLM_EncodeGetDevices(uint8_t *out);
 /* sends at most RFTLM_MAX_DEVICES entries; total says how many were found */
@@ -119,6 +169,9 @@ bool RFTLM_DecoderPush(rftlm_decoder_t *dec, uint8_t byte);
 bool RFTLM_ParseTlm(const rftlm_decoder_t *dec, rftlm_tlm_t *tlm);
 bool RFTLM_ParsePid(const rftlm_decoder_t *dec, rftlm_pid_t *pid); /* RFTLM_PID or RFTLM_SET_PID */
 bool RFTLM_ParseAck(const rftlm_decoder_t *dec, rftlm_ack_t *ack);
+bool RFTLM_ParseState(const rftlm_decoder_t *dec, rftlm_state_t *st);
+bool RFTLM_ParseSetpoint(const rftlm_decoder_t *dec, rftlm_setpoint_t *sp);
+bool RFTLM_ParseSensors(const rftlm_decoder_t *dec, rftlm_sensors_t *sn);
 /* dev must hold RFTLM_MAX_DEVICES; *count = entries in this frame, *total = found on the FC */
 bool RFTLM_ParseDevices(const rftlm_decoder_t *dec, devscan_entry_t *dev, uint32_t *count, uint32_t *total);
 bool RFTLM_ParseNrfCfg(const rftlm_decoder_t *dec, devscan_nrf_cfg_t *cfg);

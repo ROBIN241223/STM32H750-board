@@ -67,9 +67,9 @@ RAM (xrw)      : ORIGIN = 0x24000000, LENGTH = 512K
 RAM_D2 (xrw)      : ORIGIN = 0x30000000, LENGTH = 288K
 RAM_D3 (xrw)      : ORIGIN = 0x38000000, LENGTH = 64K
 ITCMRAM (xrw)      : ORIGIN = 0x00000000, LENGTH = 64K
-/* QSPI app bank A. 0x90000000-0x90003FFF is the OTA config sector
- * (OTA_ADDR_CONFIG); the bootloader jumps to 0x90004000 (OTA_ADDR_APP_A). */
-FLASH (rx)      : ORIGIN = 0x90004000, LENGTH = 1008K
+/* QSPI app bank A (OTA_ADDR_APP_A). The OTA config sector sits right after it at
+ * 0x900FC000 (OTA_ADDR_CONFIG), so LENGTH must not grow past 1008K. */
+FLASH (rx)      : ORIGIN = 0x90000000, LENGTH = 1008K
 }
 
 /* Define output sections */

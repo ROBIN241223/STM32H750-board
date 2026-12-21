@@ -50,6 +50,8 @@ void ROS2_Sensor_Init(void);
  * @param data Pointer to sensor data structure to fill
  */
 void ROS2_Sensor_Read(sensor_data_t *data);
+/* battery voltage of the last ROS2_Sensor_Task reading (mV), NAN before the first */
+float ROS2_Sensor_LastVbatMv(void);
 
 /**
  * @brief FreeRTOS task: reads sensors and sends to ROS2 at 50Hz

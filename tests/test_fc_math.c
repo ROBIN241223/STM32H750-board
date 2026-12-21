@@ -18,6 +18,7 @@
 #include "fc_rrt.h"
 #include "fc_planner.h"
 #include "fc_avoid.h"
+#include "fc_hover.h"
 #include "fc_slam.h"
 #include "imu_icm42688.h"
 #include "imu_port_spi.h"
@@ -1377,6 +1378,12 @@ static void test_orb(void)
     assert(!FC_Orb_Publish((fc_orb_id_t)FC_ORB_TOPIC_COUNT, &gyro));
     assert(!FC_Orb_Publish(FC_ORB_SENSOR_GYRO, NULL));
     assert(!FC_Orb_Copy(FC_ORB_SENSOR_ACCEL, &out));
+    {   /* every topic has a size: a missing one refuses all publishes (GPS did) */
+        uint8_t blob[96] = { 0 };
+        for (int id = 0; id < (int)FC_ORB_TOPIC_COUNT; id++) {
+            assert(FC_Orb_Publish((fc_orb_id_t)id, blob));
+        }
+    }
     assert(!FC_Orb_Copy(FC_ORB_SENSOR_GYRO, NULL));
     FC_Orb_Reset();
     assert(FC_Orb_Valid(FC_ORB_SENSOR_GYRO) == false);
@@ -1542,6 +1549,80 @@ static void test_mission_hold_sequence(void)
     assert(!FC_Mission_Update(&cfg, &m, &st, dt, &sp));
 
     printf("test_mission_hold_sequence: t=%.1f s OK\n", t);
+}
+
+/* the way onto an orbit heads at its centre, often the obstacle orbited: it is
+ * flown no faster than the circle (gauntlet 201 came in at 3 m/s and cut 1 m
+ * in towards the tower) */
+static void test_mission_loiter_approach_speed(void)
+{
+    fc_mission_config_t cfg;
+    fc_mission_t m;
+    fc_estimator_state_t st;
+    fc_position_setpoint_t sp;
+    const float dt = 0.02f;
+    FC_Mission_ConfigDefault(&cfg);
+    cfg.cruise_speed = 5.0f;
+    memset(&st, 0, sizeof(st));
+    st.pos_valid = 1U;
+    st.pos_ned[0] = -14.0f;                         /* 14 m from the centre */
+    st.pos_ned[2] = -5.0f;
+    FC_Mission_Init(&m);
+    assert(FC_Mission_Append(&m, FC_MISSION_NAV_LOITER_TURNS, 1.0f, 0, -4.5f, NAN, 0, 0, 5.0f));
+    assert(FC_Mission_Start(&m, &st));
+    float om = cfg.loiter_omega;
+    if ((4.5f * om) > cfg.cruise_speed) { om = cfg.cruise_speed / 4.5f; }
+    float vmax = 0.0f;
+    for (float t = 0.0f; (t < 20.0f) && (hypotf(st.pos_ned[0], st.pos_ned[1]) > 4.6f); t += dt) {
+        assert(FC_Mission_Update(&cfg, &m, &st, dt, &sp));
+        vmax = fmaxf(vmax, hypotf(sp.velocity_ned[0], sp.velocity_ned[1]));
+        st.pos_ned[0] = sp.position_ned[0];
+        st.pos_ned[1] = sp.position_ned[1];
+    }
+    assert(vmax <= 4.5f * om + 0.05f);
+    printf("test_mission_loiter_approach_speed: way in at %.2f m/s max (circle %.2f m/s) OK\n", vmax, 4.5f * om);
+}
+
+/* the same way in, flown by a vehicle that trails its command (0.45 s, the
+ * Gazebo x500) under a P position loop: the catch-up term pushed it past the
+ * stopping reference, 1 m in towards the tower in every gauntlet flight */
+static void test_mission_loiter_approach_no_cut_in(void)
+{
+    fc_mission_config_t cfg;
+    fc_mission_t m;
+    fc_estimator_state_t st;
+    fc_position_setpoint_t sp;
+    const float dt = 0.02f;
+    const float kp = 0.95f;
+    FC_Mission_ConfigDefault(&cfg);
+    cfg.cruise_speed = 5.0f;
+    memset(&st, 0, sizeof(st));
+    st.pos_valid = 1U;
+    st.pos_ned[0] = -9.3f;                          /* 9.3 m out, as at the tower */
+    st.pos_ned[2] = -5.0f;
+    FC_Mission_Init(&m);
+    assert(FC_Mission_Append(&m, FC_MISSION_NAV_LOITER_TURNS, 1.0f, 0, -4.5f, NAN, 0, 0, 5.0f));
+    assert(FC_Mission_Start(&m, &st));
+    float v[2] = { 0.0f, 0.0f };
+    float r_min = 1e9f;
+    for (float t = 0.0f; t < 12.0f; t += dt) {
+        assert(FC_Mission_Update(&cfg, &m, &st, dt, &sp));
+        float a[2];
+        for (int i = 0; i < 2; i++) {
+            const float c = kp * (sp.position_ned[i] - st.pos_ned[i]) + sp.velocity_ned[i];
+            a[i] = (c - v[i]) / 0.45f;
+        }
+        const float an = hypotf(a[0], a[1]);
+        if (an > 3.0f) { a[0] *= 3.0f / an; a[1] *= 3.0f / an; }
+        for (int i = 0; i < 2; i++) {
+            v[i] += a[i] * dt;
+            st.pos_ned[i] += v[i] * dt;
+            st.vel_ned[i] = v[i];
+        }
+        r_min = fminf(r_min, hypotf(st.pos_ned[0], st.pos_ned[1]));
+    }
+    assert(r_min > 4.5f - 0.25f);                   /* 0.53 m in without the vehicle's own brake */
+    printf("test_mission_loiter_approach_no_cut_in: closest to the centre %.2f m (circle 4.50) OK\n", r_min);
 }
 
 static void test_mission_loiter(void)
@@ -1794,6 +1875,38 @@ static void test_planner_detour_and_block(void)
     printf("test_planner_detour_and_block: %d pts OK\n", n);
 }
 
+/* the collision prevention holds the vehicle still on a leg the inflated
+ * map calls clear (a doorway in Gazebo, hovering for minutes): the avoidance
+ * re-plans after FC_AVOID_STUCK_S, and asks the GCS when that does not help */
+static void test_avoid_stuck_forces_replan(void)
+{
+    fc_mission_t m;
+    fc_estimator_state_t st;
+    fc_avoid_t av;
+    const float dt = 0.02f;
+    memset(&st, 0, sizeof(st));
+    st.pos_valid = 1U;
+    st.pos_ned[2] = -6.0f;
+    FC_Planner_Init(0.0f, 0.0f, 1.5f);
+    FC_Avoid_Init(&av, 15.0f);
+    FC_Mission_Init(&m);
+    assert(FC_Mission_Append(&m, FC_MISSION_NAV_WAYPOINT, 0, 0, 0, NAN, 20.0f, 0.0f, 6.0f));
+    assert(FC_Mission_Start(&m, &st));
+    float t = 0.0f;
+    float t_replan = -1.0f;
+    uint32_t s = FC_AVOID_OK;
+    while ((s != FC_AVOID_BLOCKED) && (t < 60.0f)) {
+        av.cp_v_allow = 0.0f;               /* FC_Avoid_Constrain holding it, vehicle still */
+        s = FC_Avoid_Update(&av, &m, &st, dt);
+        if ((s == FC_AVOID_REPLANNED) && (t_replan < 0.0f)) { t_replan = t; }
+        t += dt;
+    }
+    assert(t_replan >= FC_AVOID_STUCK_S - 0.1f && t_replan < FC_AVOID_STUCK_S + 1.0f);
+    assert(s == FC_AVOID_BLOCKED);          /* re-plans did not get it moving */
+    assert(t < (FC_AVOID_STUCK_MAX + 1U) * (FC_AVOID_STUCK_S + 1.0f));
+    printf("test_avoid_stuck_forces_replan: re-plan after %.1f s, GCS asked after %.1f s OK\n", t_replan, t);
+}
+
 static void test_avoid_replan_and_decisions(void)
 {
     fc_mission_config_t cfg;
@@ -2007,9 +2120,10 @@ static void mark_cell(float n, float e)
     FC_Planner_AddScan(&one, 1, 0.0f, 0.1f, 15.0f, n - 0.3f, e, 0.0f);
 }
 
-/* A passage the grid search closes (its inflated cells meet) but the vehicle
- * fits through: the same 2.5 m gap the lidar logged between two buildings in
- * Gazebo. The MPC fallback flies it slowly, keeping its hard clearance. */
+/* The 2.5 m gap the lidar logged between two buildings in Gazebo: closed at
+ * the 1.5 and 1.0 m margins, open at the narrow one (one cell). The narrow
+ * route flies it slowly, keeping the hard clearance. (It used to need the MPC
+ * fallback, which only runs when there is no way round at all.) */
 static void test_avoid_mpc_through_gap(void)
 {
     fc_mission_config_t cfg;
@@ -2040,6 +2154,8 @@ static void test_avoid_mpc_through_gap(void)
     assert(FC_Planner_Plan(11.5f, 3.0f, NAN, 11.5f, -5.0f, tmp, FC_PLANNER_MAX_PTS) < 1);
     FC_Planner_SetInflation(1.0f);
     assert(FC_Planner_Plan(11.5f, 3.0f, NAN, 11.5f, -5.0f, tmp, FC_PLANNER_MAX_PTS) < 1);
+    FC_Planner_SetInflation(FC_AVOID_NARROW_INFLATE_M);
+    assert(FC_Planner_Plan(11.5f, 3.0f, NAN, 11.5f, -5.0f, tmp, FC_PLANNER_MAX_PTS) >= 1);
     FC_Planner_SetInflation(1.5f);
 
     FC_Avoid_Init(&av, 15.0f);
@@ -2081,12 +2197,59 @@ static void test_avoid_mpc_through_gap(void)
     }
     assert(reached);
     assert(out_again);
-    assert((av.mpc_plans + av.rrt_plans) >= 1U);    /* a fallback planner, not the grid search */
     assert(min_clear >= FC_MPC_HARD_CLEAR_M);
     assert(jmax <= 8.0f + 1e-3f);                   /* the speed cap brakes, it does not step */
     assert(vmax_gap <= FC_MISSION_SLOW_SPEED + 0.05f);
     printf("test_avoid_mpc_through_gap: %u RRT* routes, %u MPC solves, clearance %.2f m, speed %.2f m/s, jerk max %.1f, t=%.1f s OK\n",
            av.rrt_plans, av.mpc_plans, min_clear, vmax_gap, jmax, t);
+}
+
+/* Gazebo slalom flight 162: a 3 m door in a wall, with a way round the wall
+ * end (50 m). The lidar marked the door's edge cells inside it, which closed
+ * it at the 1.0 m narrow margin, and the vehicle flew round. */
+static void test_avoid_through_3m_door(void)
+{
+    fc_mission_config_t cfg;
+    fc_mission_t m;
+    fc_estimator_state_t st;
+    fc_position_setpoint_t sp;
+    fc_avoid_t av;
+    const float dt = 0.02f;
+    FC_Mission_ConfigDefault(&cfg);
+    cfg.cruise_speed = 3.0f;
+    memset(&st, 0, sizeof(st));
+    st.pos_valid = 1U;
+    st.pos_ned[0] = 14.5f;
+    st.pos_ned[1] = -9.0f;
+    st.pos_ned[2] = -5.0f;
+    FC_Planner_Init(14.0f, -14.0f, 1.5f);
+    for (float n = -6.0f; n <= 36.0f; n += 0.25f) {     /* wall E -14, door N 13-16 */
+        if ((n > 13.01f) && (n < 15.74f)) { continue; } /* edge cells inside the door */
+        mark_cell(n, -14.0f);
+    }
+    FC_Avoid_Init(&av, 15.0f);
+    FC_Mission_Init(&m);
+    assert(FC_Mission_Append(&m, FC_MISSION_NAV_WAYPOINT, 0, 0, 0, NAN, 14.5f, -20.0f, 5.0f));
+    assert(FC_Mission_Start(&m, &st));
+    float t = 0.0f;
+    float off = 0.0f;
+    float min_clear = 1e9f;
+    while (FC_Mission_Active(&m) && (t < 60.0f)) {
+        assert(FC_Avoid_Update(&av, &m, &st, dt) != FC_AVOID_BLOCKED);
+        assert(FC_Mission_Update(&cfg, &m, &st, dt, &sp));
+        st.vel_ned[0] = (sp.position_ned[0] - st.pos_ned[0]) / dt;
+        st.vel_ned[1] = (sp.position_ned[1] - st.pos_ned[1]) / dt;
+        st.pos_ned[0] = sp.position_ned[0];
+        st.pos_ned[1] = sp.position_ned[1];
+        off = fmaxf(off, fabsf(st.pos_ned[0] - 14.5f));
+        min_clear = fminf(min_clear, FC_Planner_Distance(st.pos_ned[0], st.pos_ned[1], NULL, NULL));
+        t += dt;
+    }
+    assert(!FC_Mission_Active(&m));
+    assert(off < 1.5f);                                 /* through the door, not round the wall */
+    assert(min_clear >= FC_MPC_HARD_CLEAR_M);
+    printf("test_avoid_through_3m_door: through the door, %.2f m off its centre line, clearance %.2f m, t=%.1f s OK\n",
+           off, min_clear, t);
 }
 
 /* Gazebo regression: hovering on a goal inside a narrow gap on an RRT* route,
@@ -2761,6 +2924,168 @@ static void test_avoid_constrain_stops_before_wall(void)
            vmax, min_d);
 }
 
+/* a setpoint slightly into a long wall: the vehicle slides along it (only the
+ * approach is braked), never closer than a head-on stop */
+static void test_avoid_constrain_slides_along_wall(void)
+{
+    fc_avoid_t av;
+    fc_estimator_state_t st;
+    fc_position_setpoint_t sp;
+    const float dt = 0.02f;
+    const float kp = 0.95f;
+    FC_Planner_Init(0.0f, 0.0f, 1.5f);
+    for (float n = -10.25f; n <= 30.3f; n += 0.5f) {
+        mark_cell(n, 2.25f);                        /* wall face E 2.0, along north */
+    }
+    FC_Avoid_Init(&av, 15.0f);
+    memset(&st, 0, sizeof(st));
+    st.pos_valid = 1U;
+    st.pos_ned[2] = -5.0f;
+    float v[2] = { 0.0f, 0.0f };
+    float min_d = 1e9f;
+    float t = 0.0f;
+    for (; (t < 20.0f) && (st.pos_ned[0] < 20.0f); t += dt) {
+        memset(&sp, 0, sizeof(sp));
+        sp.position_ned[0] = st.pos_ned[0] + 3.0f;  /* a carrot 3 m ahead, 10 deg into the wall */
+        sp.position_ned[1] = st.pos_ned[1] + 0.53f;
+        sp.position_ned[2] = -5.0f;
+        sp.velocity_ned[0] = 2.95f;
+        sp.velocity_ned[1] = 0.52f;
+        FC_Avoid_Constrain(&av, &st, &sp, kp);
+        float c[2];
+        for (int i = 0; i < 2; i++) {
+            c[i] = kp * (sp.position_ned[i] - st.pos_ned[i]) + sp.velocity_ned[i];
+        }
+        float a[2] = { (c[0] - v[0]) / 0.15f, (c[1] - v[1]) / 0.15f };
+        const float an = hypotf(a[0], a[1]);
+        if (an > 3.0f) { a[0] *= 3.0f / an; a[1] *= 3.0f / an; }
+        for (int i = 0; i < 2; i++) {
+            v[i] += a[i] * dt;
+            st.pos_ned[i] += v[i] * dt;
+            st.vel_ned[i] = v[i];
+        }
+        min_d = fminf(min_d, 2.0f - st.pos_ned[1]);
+    }
+    assert(st.pos_ned[0] >= 20.0f);                 /* kept going along the wall ... */
+    assert(t < 12.0f);                              /* ... near cruise speed, no crawl */
+    assert(min_d > 0.35f + 0.2f);                   /* frame 0.35 m + margin */
+    printf("test_avoid_constrain_slides_along_wall: 20 m along the wall in %.1f s, closest %.2f m OK\n", t, min_d);
+}
+
+/* a route that turns 90 deg before a wall: flying along it the vehicle keeps
+ * its speed (it used to brake for the wall straight ahead, 5 m/s needs 12 m),
+ * and still never gets close to the wall */
+/* a route that turns 2 m before a wall, flown at 5 m/s by a vehicle that
+ * lags its command (0.45 s, as the Gazebo x500 did into a building in flight
+ * 143): the brake must hold it off the wall it heads at, turn or not */
+static void test_avoid_constrain_follows_route_turn(float *vmax_out)
+{
+    fc_mission_config_t cfg;
+    fc_mission_t m;
+    fc_avoid_t av;
+    fc_estimator_state_t st;
+    fc_position_setpoint_t sp;
+    const float dt = 0.02f;
+    const float kp = 0.95f;
+    FC_Mission_ConfigDefault(&cfg);
+    cfg.cruise_speed = 5.0f;
+    FC_Planner_Init(0.0f, 0.0f, 1.5f);
+    for (float e = -10.25f; e <= 20.3f; e += 0.5f) {
+        mark_cell(12.25f, e);                       /* wall face N 12.0 */
+    }
+    FC_Avoid_Init(&av, 15.0f);
+    memset(&st, 0, sizeof(st));
+    st.pos_valid = 1U;
+    st.pos_ned[2] = -5.0f;
+    FC_Mission_Init(&m);
+    assert(FC_Mission_Append(&m, FC_MISSION_NAV_WAYPOINT, 0, 0, 0, NAN, 10.0f, 0.0f, 5.0f));
+    assert(FC_Mission_Append(&m, FC_MISSION_NAV_WAYPOINT, 0, 0, 0, NAN, 10.0f, 15.0f, 5.0f));
+    m.items[0].flags = FC_MISSION_ITEM_DETOUR;
+    m.items[0].p3 = 1.75f;
+    assert(FC_Mission_Start(&m, &st));
+    float v[2] = { 0.0f, 0.0f };
+    float min_d = 1e9f;
+    float vmax = 0.0f;
+    for (float t = 0.0f; FC_Mission_Active(&m) && (t < 30.0f); t += dt) {
+        (void)FC_Avoid_Update(&av, &m, &st, dt);
+        assert(FC_Mission_Update(&cfg, &m, &st, dt, &sp));
+        FC_Avoid_Constrain(&av, &st, &sp, kp);
+        float c[2];
+        for (int i = 0; i < 2; i++) {
+            c[i] = kp * (sp.position_ned[i] - st.pos_ned[i]) + sp.velocity_ned[i];
+        }
+        float a[2] = { (c[0] - v[0]) / 0.45f, (c[1] - v[1]) / 0.45f };
+        const float an = hypotf(a[0], a[1]);
+        if (an > 3.0f) { a[0] *= 3.0f / an; a[1] *= 3.0f / an; }
+        for (int i = 0; i < 2; i++) {
+            v[i] += a[i] * dt;
+            st.pos_ned[i] += v[i] * dt;
+            st.vel_ned[i] = v[i];
+        }
+        if (st.pos_ned[0] < 7.0f) {
+            vmax = fmaxf(vmax, hypotf(v[0], v[1]));
+        }
+        min_d = fminf(min_d, 12.0f - st.pos_ned[0]);
+    }
+    assert(!FC_Mission_Active(&m));
+    assert(min_d > 0.9f);                           /* 0.72 m when it braked for the route */
+    *vmax_out = vmax;
+    printf("test_avoid_constrain_follows_route_turn: %.2f m/s towards the wall before the turn, closest %.2f m OK\n",
+           vmax, min_d);
+}
+
+/* a vehicle 20 % heavier than configured (hover thrust 0.6, not 0.5) on a
+ * P-P altitude loop without integrator: with the fixed 0.5 it sags; the
+ * estimator learns 0.6 and the sag goes */
+static float hover_sag(bool estimate, float *learned)
+{
+    fc_hover_t h;
+    FC_Hover_Init(&h, 0.5f);
+    const float dt = 0.004f;
+    float z = 0.0f, vz = 0.0f, thr = 0.0f;
+    float lift_t = -1.0f;
+    uint32_t seed = 7U;
+    for (float t = 0.0f; t < 30.0f; t += dt) {
+        const float th = estimate ? FC_Hover_Thrust(&h) : 0.5f;
+        const float vsp = fminf(1.0f * (5.0f - z), 0.3f);   /* climb limit: 0.3 m/s */
+        const float acc_sp = 3.0f * (vsp - vz);
+        const float cmd = fminf(fmaxf(th * (1.0f + acc_sp / 9.80665f), 0.0f), 1.0f);
+        thr += (cmd - thr) * dt / 0.05f;                     /* motor lag */
+        seed = seed * 1103515245U + 12345U;
+        const float noise = 0.3f * ((float)((seed >> 16) & 0x7FFFU) / 16384.0f - 1.0f);
+        vz += (9.80665f * (thr / 0.6f - 1.0f) + noise) * dt;
+        z += vz * dt;
+        if (z <= 0.0f) {                                     /* the ground */
+            z = 0.0f;
+            vz = fmaxf(vz, 0.0f);
+        } else if (lift_t < 0.0f) {
+            lift_t = t;
+        }
+        if (estimate && z < 0.3f && vz < 0.1f) {             /* not climbing yet */
+            FC_Hover_TakeoffSearch(&h, dt);
+        }
+        FC_Hover_Update(&h, cmd, vz, dt, z > 0.3f);
+    }
+    *learned = h.hover;
+    if (estimate) {
+        assert(lift_t > 0.0f && lift_t < 2.0f);             /* found the lift-off thrust */
+        assert(h.valid != 0U);                               /* weighed */
+    }
+    return 5.0f - z;
+}
+
+static void test_hover_estimator_removes_sag(void)
+{
+    float th_fixed, th_est;
+    const float sag_fixed = hover_sag(false, &th_fixed);
+    const float sag_est = hover_sag(true, &th_est);
+    assert(sag_fixed > 4.9f);                        /* 0.3 m/s cap: never leaves the ground */
+    assert(fabsf(th_est - 0.6f) < 0.015f);           /* learned the mass */
+    assert(fabsf(sag_est) < 0.05f);
+    printf("test_hover_estimator_removes_sag: 20%% heavy: fixed stays %.2f m low (on the ground), estimated %.3f m, hover %.3f (true 0.600) OK\n",
+           sag_fixed, sag_est, th_est);
+}
+
 /* a re-plan that turns the route 90 deg at cruise speed: the jerk-limited
  * setpoint smoother keeps acceleration and jerk bounded (it was a step) */
 static void test_mission_replan_jerk_bounded(void)
@@ -2810,7 +3135,9 @@ static void test_mission_replan_jerk_bounded(void)
 }
 
 /* detour corners are rounded (Bezier) at speed instead of stopped at */
-static void test_mission_detour_corner_rounding(void)
+/* fly the 90 deg detour corner (10, 0) with route clearance p3; returns the
+ * lowest speed near the corner and how close the curve passes the corner point */
+static void fly_detour_corner(float p3, float *v_min_out, float *closest_out, float *t_out, bool *blended_out)
 {
     fc_mission_config_t cfg;
     fc_mission_t m;
@@ -2828,6 +3155,7 @@ static void test_mission_detour_corner_rounding(void)
     assert(FC_Mission_Append(&m, FC_MISSION_NAV_WAYPOINT, 0, 0, 0, NAN, 10.0f, 0, 5.0f));
     assert(FC_Mission_Append(&m, FC_MISSION_NAV_WAYPOINT, 0, 0, 0, NAN, 10.0f, 10.0f, 5.0f));
     m.items[1].flags = FC_MISSION_ITEM_DETOUR;      /* 90 deg detour corner at (10, 0) */
+    m.items[1].p3 = p3;
     assert(FC_Mission_Start(&m, &st));
     float t = 0.0f, v_min_corner = 99.0f, closest = 99.0f;
     bool blended = false;
@@ -2838,7 +3166,7 @@ static void test_mission_detour_corner_rounding(void)
         st.pos_ned[2] = sp.position_ned[2];
         const float dn = 10.0f - st.pos_ned[0];
         const float de = st.pos_ned[1];
-        if ((dn < 2.0f) && (de < 2.0f) && (FC_Mission_Index(&m) >= 1U)) {   /* around the corner */
+        if ((dn < 4.5f) && (de < 4.5f) && (FC_Mission_Index(&m) >= 1U)) {   /* around the corner */
             const float v = sqrtf(sp.velocity_ned[0] * sp.velocity_ned[0] + sp.velocity_ned[1] * sp.velocity_ned[1]);
             if (v < v_min_corner) { v_min_corner = v; }
             const float c = sqrtf(dn * dn + de * de);    /* how far the curve passes the corner */
@@ -2849,6 +3177,17 @@ static void test_mission_detour_corner_rounding(void)
         if (FC_Mission_Index(&m) == 2U && st.pos_ned[1] > 5.0f) { break; }
         assert(t < 60.0f);
     }
+    *v_min_out = v_min_corner;
+    *closest_out = closest;
+    *t_out = t;
+    *blended_out = blended;
+}
+
+static void test_mission_detour_corner_rounding(void)
+{
+    float v_min_corner, closest, t;
+    bool blended;
+    fly_detour_corner(0.0f, &v_min_corner, &closest, &t, &blended);   /* clearance unknown */
     assert(blended);
     assert(v_min_corner > 1.0f);       /* never stops at the corner */
     /* rounded (does not pass through the corner point), but close to it; the
@@ -2856,6 +3195,58 @@ static void test_mission_detour_corner_rounding(void)
     assert(closest > 0.2f && closest < 0.7f);
     printf("test_mission_detour_corner_rounding: v_corner_min=%.2f m/s corner cut=%.2f m t=%.1f s OK\n",
            v_min_corner, closest, t);
+}
+
+/* the vehicle is held back (collision prevention) while the reference rounds
+ * a corner: the reference waits at the leash, and must move on once the
+ * vehicle follows again (Gazebo: hovered for minutes, ref_v stuck at 0) */
+static void test_mission_corner_resumes_after_hold(void)
+{
+    fc_mission_config_t cfg;
+    fc_mission_t m;
+    fc_estimator_state_t st;
+    fc_position_setpoint_t sp;
+    const float dt = 0.02f;
+    FC_Mission_ConfigDefault(&cfg);
+    cfg.cruise_speed = 3.0f;
+    cfg.acc_xy = 1.5f;
+    memset(&st, 0, sizeof(st));
+    st.pos_valid = 1U;
+    st.pos_ned[2] = -5.0f;
+    FC_Mission_Init(&m);
+    assert(FC_Mission_Append(&m, FC_MISSION_NAV_WAYPOINT, 0, 0, 3.0f, NAN, 5.0f, 0, 5.0f));
+    assert(FC_Mission_Append(&m, FC_MISSION_NAV_WAYPOINT, 0, 0, 0, NAN, 5.0f, 10.0f, 5.0f));
+    m.items[0].flags = FC_MISSION_ITEM_DETOUR;      /* wide corner (b = 4 m) at (5, 0) */
+    assert(FC_Mission_Start(&m, &st));
+    float t = 0.0f;
+    for (; t < 6.0f; t += dt) {                      /* held at the start */
+        assert(FC_Mission_Update(&cfg, &m, &st, dt, &sp));
+    }
+    for (; FC_Mission_Active(&m) && (t < 40.0f); t += dt) {   /* released: follows */
+        assert(FC_Mission_Update(&cfg, &m, &st, dt, &sp));
+        st.pos_ned[0] = sp.position_ned[0];
+        st.pos_ned[1] = sp.position_ned[1];
+        st.pos_ned[2] = sp.position_ned[2];
+    }
+    assert(!FC_Mission_Active(&m));
+    assert(t < 14.0f);                               /* 20.8 s when the curve crawled at 0.3 m/s */
+    printf("test_mission_corner_resumes_after_hold: done at t=%.1f s OK\n", t);
+}
+
+/* a corner with room to spare is rounded wider and flown faster, and the
+ * curve never strays further than that spare room */
+static void test_mission_detour_corner_uses_clearance(void)
+{
+    float v0, c0, t0, v1, c1, t1;
+    bool b0, b1;
+    fly_detour_corner(0.0f, &v0, &c0, &t0, &b0);
+    const float p3 = 2.0f;
+    fly_detour_corner(p3, &v1, &c1, &t1, &b1);
+    assert(b1);
+    assert(v1 > v0 + 0.3f);                                /* faster through the turn */
+    assert(c1 <= (p3 - FC_MISSION_CORNER_CLEAR_M) + 0.05f); /* within the spare clearance */
+    printf("test_mission_detour_corner_uses_clearance: v_corner_min %.2f -> %.2f m/s, cut %.2f -> %.2f m OK\n",
+           v0, v1, c0, c1);
 }
 
 static void test_mission_yaw(void)
@@ -2925,16 +3316,28 @@ int main(void)
     test_mission_config_defaults();
     test_mission_hold_sequence();
     test_mission_loiter();
+    test_mission_loiter_approach_speed();
+    test_mission_loiter_approach_no_cut_in();
     test_mission_qgc_paths();
     test_planner_detour_and_block();
     test_avoid_replan_and_decisions();
+    test_avoid_stuck_forces_replan();
     test_estimator_no_bias_learning_in_air();
     test_planner_escape_keeps_clear();
     test_planner_no_shortcut_through_wall();
     test_mission_detour_corner_rounding();
+    test_mission_detour_corner_uses_clearance();
+    test_mission_corner_resumes_after_hold();
     test_mission_replan_jerk_bounded();
     test_avoid_mpc_through_gap();
+    test_avoid_through_3m_door();
     test_avoid_constrain_stops_before_wall();
+    test_avoid_constrain_slides_along_wall();
+    test_hover_estimator_removes_sag();
+    {
+        float vmax;
+        test_avoid_constrain_follows_route_turn(&vmax);
+    }
     test_planner_rolling_map_stops_beyond_40m();
     test_avoid_floor_over_roof();
     test_slam_tracks_loop();

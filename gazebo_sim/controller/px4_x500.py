@@ -76,7 +76,10 @@ LOIT_RAMP = float(os.environ.get('GZ_LOITER_RAMP', '3.0'))    # s to spiral onto
 CLIMB_R = float(os.environ.get('GZ_CLIMB_RATE', '0.4'))       # climb rate (m/s up)
 DESC_R = float(os.environ.get('GZ_DESC_RATE', '0.3'))         # descend rate (m/s down)
 XY_ACC_R = float(os.environ.get('GZ_WP_ACC_R', '0.8'))        # waypoint acceptance radius (m)
-CRUISE = float(os.environ.get('GZ_CRUISE', '3.0'))            # mission cruise speed (m/s)
+LAND_TOUCH_Z = 0.03    # m, Gazebo z on the pad is -0.013: on the ground below this
+LAND_RAMP_S = float(os.environ.get('GZ_LAND_RAMP_S', '2.0'))   # throttle down to idle over this
+LAND_HOLD_S = float(os.environ.get('GZ_LAND_HOLD_S', '5.0'))   # motors stop this long after touchdown
+CRUISE = float(os.environ.get('GZ_CRUISE', '5.0'))            # mission cruise speed (m/s), PX4 MPC_XY_CRUISE
 ACC_XY = float(os.environ.get('GZ_ACC_XY', '1.5'))            # reference-point accel (m/s^2)
 
 # --- flight-path logging (GZ_LOG / GZ_LOG_HZ / GZ_LOG_NOHEADER) ------------
@@ -84,6 +87,7 @@ ACC_XY = float(os.environ.get('GZ_ACC_XY', '1.5'))            # reference-point 
 # replayed and analysed offline (tools/analyze_flight.py). Without it, tilt
 # during LOITER/RTL/LAND can only be guessed at from the 2 Hz stdout line.
 LOG_HZ = float(os.environ.get('GZ_LOG_HZ', '25.0'))
+SYSID_AMP = float(os.environ.get('GZ_SYSID', '0'))  # torque doublet amplitude, 0 = off
 LOG_PATH = os.environ.get('GZ_LOG', '')
 LOG_QUIET = os.environ.get('GZ_LOG_NOHEADER', '') != ''
 LOG_DIR = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -95,6 +99,8 @@ LOG_FIELDS = (
     'acc_x', 'acc_y', 'acc_z', 'thr', 'tq_roll', 'tq_pitch', 'tq_yaw',
     'm0', 'm1', 'm2', 'm3', 'acc_sp_x', 'acc_sp_y', 'acc_sp_z',
     'guard', 'gc', 'ml', 'ld', 'launched',
+    'cap', 'cpv',   # avoidance speed cap (0 = none), collision-prevention allowed speed (-1 = not limiting)
+    'hover',        # hover thrust in use (estimated mass)
 )
 
 def _default_log_path():
@@ -521,6 +527,7 @@ class AvoidState(ctypes.Structure):
         ('level_goal_ne', ctypes.c_float * 2), ('map_alt', ctypes.c_float), ('map_pending', ctypes.c_uint32),
         ('cp_limited', ctypes.c_uint32), ('cp_v_allow', ctypes.c_float),
         ('floor_alt', ctypes.c_float), ('floor_hold_s', ctypes.c_float),
+        ('stuck_s', ctypes.c_float), ('stuck_replans', ctypes.c_uint32),
     ]
 
 
@@ -673,6 +680,11 @@ rate_cfg = RateConfig()
 mix_cfg = MixerConfig()
 est_cfg = EstimatorConfig()
 _lib.FC_Position_ConfigDefault(ctypes.byref(pos_cfg))
+# HOVER0: the controller's nominal hover thrust (empty vehicle, mass MG/g).
+# MOTOR_N_HOVER: the collective that really holds the sim vehicle; set it above
+# HOVER0 to fly a heavier one, e.g. GZ_MOTOR_N_HOVER=0.6 = 20 % payload.
+HOVER0 = pos_cfg.hover_thrust
+MOTOR_N_HOVER = float(os.environ.get('GZ_MOTOR_N_HOVER', HOVER0))
 _lib.FC_Attitude_ConfigDefault(ctypes.byref(att_cfg))
 _lib.FC_RateControl_ConfigDefault(ctypes.byref(rate_cfg))
 _lib.FC_Mixer_ConfigDefault(ctypes.byref(mix_cfg))
@@ -713,8 +725,44 @@ rate_cfg.lim_rate_int[2] = 0.04
 # guard owns every STAB/RECOVER gain override and restore.
 guard_cfg = GuardConfig()
 guard_state = GuardState()
+# FC RF telemetry on a pty for drone-rf-tuner (see rftlm_link.py); GZ_RFTLM=0 turns it off
+RFTLM = None
+if os.environ.get('GZ_RFTLM', '1') == '1':
+    from rftlm_link import RftlmLink
+    RFTLM = RftlmLink(rate_cfg, float(os.environ.get('GZ_RFTLM_HZ', '100')))   # SIL loop rate
+    print('-> rf_tuner link: %s -> %s' % (RFTLM.path, RFTLM.tty), flush=True)
+last_rate_sp = [0.0, 0.0, 0.0]   # rate setpoint of the last control step, for the telemetry
+last_sp = {'att': (0.0, 0.0, 0.0), 'pos': (0.0, 0.0, 0.0), 'vel': (0.0, 0.0, 0.0), 'mode': 0, 'guard': 0}
+
+
+def quat_to_euler_deg(q):
+    """[w, x, y, z] -> roll, pitch, yaw (ZYX) in degrees."""
+    w, x, y, zq = q
+    return (math.degrees(math.atan2(2 * (w * x + y * zq), 1 - 2 * (x * x + y * y))),
+            math.degrees(math.asin(max(-1.0, min(1.0, 2 * (w * y - zq * x))))),
+            math.degrees(math.atan2(2 * (w * zq + x * y), 1 - 2 * (y * y + zq * zq))))
 guard_out = GuardOut()
 land_cfg = LandConfig()
+
+# fc_hover_t (fc_hover.h): hover thrust (mass) estimator
+class HoverState(ctypes.Structure):
+    _fields_ = [
+        ('hover', ctypes.c_float), ('var', ctypes.c_float), ('hover0', ctypes.c_float),
+        ('acc_f', ctypes.c_float), ('thr_f', ctypes.c_float), ('vz_prev', ctypes.c_float),
+        ('innov', ctypes.c_float), ('init', ctypes.c_uint), ('valid', ctypes.c_uint),
+    ]
+
+
+_lib.FC_Hover_Init.argtypes = [ctypes.POINTER(HoverState), ctypes.c_float]
+_lib.FC_Hover_Init.restype = None
+_lib.FC_Hover_Update.argtypes = [ctypes.POINTER(HoverState), ctypes.c_float, ctypes.c_float,
+                                 ctypes.c_float, ctypes.c_bool]
+_lib.FC_Hover_Update.restype = None
+_lib.FC_Hover_TakeoffSearch.argtypes = [ctypes.POINTER(HoverState), ctypes.c_float]
+_lib.FC_Hover_TakeoffSearch.restype = None
+_lib.FC_Hover_Thrust.argtypes = [ctypes.POINTER(HoverState)]
+_lib.FC_Hover_Thrust.restype = ctypes.c_float
+HOVER_EST = os.environ.get('GZ_HOVER_EST', '1') == '1'   # GZ_HOVER_EST=0: fixed hover thrust
 land_state = LandState()
 land_out = LandOut()
 _lib.FC_Guard_ConfigDefault(ctypes.byref(guard_cfg))
@@ -845,7 +893,8 @@ def alloc_loss(vals):
     hover_w = math.sqrt(MG / (4.0 * K))
     out = []
     for n in vals:
-        w = hover_w * math.sqrt(max(0.0, n) / pos_cfg.hover_thrust)
+        # the motor model is the plant: fixed, not the controller's (learned) hover thrust
+        w = hover_w * math.sqrt(max(0.0, n) / MOTOR_N_HOVER)
         out.append(max(0.0, min(WMAX, w)))
     return out
 
@@ -1059,6 +1108,13 @@ def main():
     prev_idx = 0
     t_at_tgt = None
     t_prev = None
+    hover = HoverState()
+    _lib.FC_Hover_Init(ctypes.byref(hover), ctypes.c_float(HOVER0))
+    pos_cfg.hover_thrust = HOVER0
+    land_cfg.thr_hover = HOVER0
+    mass_reported = False
+    touch_t = None          # touchdown time: throttle ramps down, motors stop LAND_HOLD_S later
+    touch_thr = None
     t_start = time.time()
     last_print = 0.0
     fade = 1.0
@@ -1108,6 +1164,7 @@ def main():
             vels[0], vels[1], vels[2], vels[3],
             out.acc_sp_ned[0], out.acc_sp_ned[1], out.acc_sp_ned[2],
             guard_, gc, ml, ld, int(launched),
+            mission.speed_cap, avoid.cp_v_allow, pos_cfg.hover_thrust,
         ))
 
     def finish_mission(t_now):
@@ -1167,6 +1224,23 @@ def main():
                 t_prev = now
                 HOME_X, HOME_Y, HOME_Z = st['x'], st['y'], z
                 print(f'-> HOME = ({HOME_X:.2f},{HOME_Y:.2f},{HOME_Z:.2f}), chuan bi cat canh', flush=True)
+
+            if RFTLM is not None:
+                RFTLM.poll(now, busy=bool(guard_state.overridden))
+                RFTLM.send(now, list(motor.normalized),
+                           (math.degrees(state.roll_rad), math.degrees(state.pitch_rad), math.degrees(state.yaw_rad)),
+                           launched, bool(motor.valid),
+                           [math.degrees(g) for g in state.gyro_rad_s] + [math.degrees(r) for r in last_rate_sp] +
+                           [torque.roll_torque, torque.pitch_torque, torque.yaw_torque,
+                            math.sqrt(sum(f * f for f in out.thrust_ned))] +
+                           list(state.pos_ned) + list(state.vel_ned), last_sp,
+                           list(state.accel_mps2) + (list(sample.mag_ut) if st['has_mag'] else [0.0] * 3) +
+                           [math.degrees(b) for b in est_cfg2.gyro_bias_rad_s] +
+                           # the sim models no battery or GPS receiver: n/a. Truth = Gazebo pose (x, -y, -z).
+                           [float('nan'), float('nan'), 255, 255, float('nan'),
+                            wrap_deg(-math.atan2(2 * (st['qw'] * st['qz'] + st['qx'] * st['qy']),
+                                                 1 - 2 * (st['qy'] ** 2 + st['qz'] ** 2)) - state.yaw_rad),
+                            math.hypot(state.pos_ned[0] - st['x'], state.pos_ned[1] + st['y'])])
 
             if QGC_LINK is not None:
                 # no new pose for 0.5 s: Gazebo is paused or gone -> refuse to arm
@@ -1432,9 +1506,16 @@ def main():
             leg_cmd = cur_cmd if cur_cmd is not None else -1
             leg_name = _MAV_NAME.get(cur_cmd, 'DONE') if cur_cmd is not None else 'DONE'
 
-            # navigator parked at the pad after the LAND leg: cut motors
-            if mission_started and not _lib.FC_Mission_Active(ctypes.byref(mission)) and z <= 0.12:
-                print('navigator da ha canh xong -> dung dong co', flush=True)
+            # after the LAND leg: keep descending on the motors until the vehicle
+            # is on the ground (it used to cut them at z <= 0.12 m, 13 cm up at
+            # 0.3 m/s: a free fall onto the pad); see the touchdown ramp below
+            if (mission_started and touch_t is None and not _lib.FC_Mission_Active(ctypes.byref(mission))
+                    and (z <= LAND_TOUCH_Z or land_out.landed)):
+                touch_t = now
+                print('cham dat -> giam ga dan, dung dong co sau %.0fs' % LAND_HOLD_S, flush=True)
+                log_event(now, 'touchdown', 'z=%.3f vz=%.2f' % (z, vz))
+            if touch_t is not None and now - touch_t >= LAND_HOLD_S:
+                print('da dung yen tren mat dat %.0fs -> dung dong co' % LAND_HOLD_S, flush=True)
                 stop_reason = 'landed_navigator_parked'
                 log_event(now, stop_reason, 'z=%.3f' % z)
                 finish_mission(now)
@@ -1668,6 +1749,29 @@ def main():
                 print('! position update invalid, disarming', flush=True)
                 publish(0.0, 0.0, 0.0, 0.0)
                 break
+            if HOVER_EST:
+                # mass estimation -> hover thrust. The position/velocity loops output
+                # m/s^2 and thrust = acc * T_h / g, so feed-forward and gains follow the
+                # mass through T_h (no extra m/m0 factor). Off the ground (> 0.5 m, no
+                # ground effect), normal flight only.
+                _lib.FC_Hover_Update(ctypes.byref(hover), ctypes.c_float(-out.thrust_ned[2]), ctypes.c_float(vz),
+                                     ctypes.c_float(dt),
+                                     ctypes.c_bool(launched and z > 0.5 and touch_t is None and guard_mode == 0))
+                if (launched and cur_cmd == MAV_CMD_NAV_TAKEOFF and touch_t is None
+                        and z < 0.5 and vz < 0.1):
+                    _lib.FC_Hover_TakeoffSearch(ctypes.byref(hover), ctypes.c_float(dt))
+                pos_cfg.hover_thrust = _lib.FC_Hover_Thrust(ctypes.byref(hover))
+                land_cfg.thr_hover = pos_cfg.hover_thrust
+                # horizontal acceleration the thrust margin allows at constant altitude,
+                # g*sqrt((T_max/T_h)^2 - 1), half of it kept for altitude and attitude
+                th = pos_cfg.hover_thrust
+                msn_cfg.acc_xy = min(ACC_XY, 0.5 * 9.80665 * math.sqrt(max(1.0 / (th * th) - 1.0, 0.0)))
+                if hover.valid and not mass_reported:
+                    mass_reported = True
+                    m_kg = MG / 9.80665 * th / HOVER0
+                    print('can drone: hover thrust %.3f -> khoi luong %.2f kg (rong %.2f kg)'
+                          % (th, m_kg, MG / 9.80665), flush=True)
+                    log_event(now, 'mass_est', 'hover=%.3f m=%.2fkg z=%.2f' % (th, m_kg, z))
 
             # --- attitude + rate loop ------------------------------------------
             # PX4 split: mc_att_control (attitude error -> body rate setpoint), then
@@ -1682,6 +1786,9 @@ def main():
                 print('! attitude update invalid, disarming', flush=True)
                 publish(0.0, 0.0, 0.0, 0.0)
                 break
+            last_rate_sp[:] = rate_sp
+            last_sp.update(att=quat_to_euler_deg(att_sp), pos=tuple(sp.position_ned), vel=tuple(sp.velocity_ned),
+                           mode=max(0, leg_cmd), guard=int(guard_mode))
 
             # rate loop: feed C rate counters with actual body rates (gyro)
             if not _lib.FC_RateControl_Update(ctypes.byref(rate_cfg), rate_sp, state.gyro_rad_s,
@@ -1689,6 +1796,13 @@ def main():
                 print('! rate update invalid, disarming', flush=True)
                 publish(0.0, 0.0, 0.0, 0.0)
                 break
+            # GZ_SYSID=A: torque doublet (+A 0.1 s, -A 0.1 s) every 2 s above 1.5 m,
+            # cycling roll/pitch/yaw, so drone-rf-tuner/tools/gazebo_sysid.py can fit
+            # the rate plant (gain, motor tau). Log with GZ_LOG_HZ=1000 (every step).
+            if SYSID_AMP > 0.0 and launched and z > 1.5:
+                ph = (now - t_start) % 2.0
+                if 1.0 <= ph < 1.2:
+                    torque_axis[int((now - t_start) // 2.0) % 3] += SYSID_AMP if ph < 1.1 else -SYSID_AMP
             torque.roll_torque = torque_axis[0]
             torque.pitch_torque = torque_axis[1]
             torque.yaw_torque = torque_axis[2]
@@ -1701,6 +1815,12 @@ def main():
             if not math.isfinite(thr):
                 thr = 0.0
             thr = max(0.12, min(1.0, thr))
+            if touch_t is not None:
+                # on the ground: throttle down gradually to idle, never a cut
+                if touch_thr is None:
+                    touch_thr = thr
+                k = min(1.0, (now - touch_t) / LAND_RAMP_S)
+                thr = min(thr, touch_thr + (0.12 - touch_thr) * k)
 
             # --- C land detector (phase E): same feed as firmware, gated by armed.
             # Only finalize when the mission is actually launched (active thrust);
@@ -1718,12 +1838,11 @@ def main():
                     print('! land update invalid, disarming', flush=True)
                     publish(0.0, 0.0, 0.0, 0.0)
                     break
-                if land_out.landed:
-                    print('phat hien da cham dat (C land detector) -> dung dong co', flush=True)
-                    stop_reason = 'landed_land_detector'
-                    log_event(now, stop_reason, 'z=%.3f' % z)
-                    finish_mission(now)
-                    break
+                if land_out.landed and touch_t is None:
+                    # landed: throttle down and stop LAND_HOLD_S later, like the LAND leg
+                    touch_t = now
+                    print('phat hien da cham dat (C land detector) -> giam ga dan', flush=True)
+                    log_event(now, 'touchdown', 'land_detector z=%.3f' % z)
 
             # --- mixer ----------------------------------------------------------
             if not _lib.FC_Mixer_Compute(ctypes.byref(mix_cfg), ctypes.byref(torque), ctypes.c_float(thr),
@@ -1816,7 +1935,8 @@ if __name__ == '__main__':
         main()
         # QGC mode: like a real vehicle, stay connected after landing and wait
         # for the next upload / Start Mission (each flight gets its own CSV).
-        while QGC_LINK is not None:
+        # a fixed GZ_LOG path holds one flight: the next one would truncate it
+        while QGC_LINK is not None and not LOG_PATH:
             print('-> san sang cho mission QGC tiep theo', flush=True)
             main()
     except KeyboardInterrupt:
@@ -1830,4 +1950,6 @@ if __name__ == '__main__':
             VIZ.close()
         if QGC_LINK is not None:
             QGC_LINK.close()
+        if RFTLM is not None:
+            RFTLM.close()
         print('done', flush=True)

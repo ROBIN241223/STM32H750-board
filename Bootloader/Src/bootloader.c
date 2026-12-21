@@ -19,10 +19,11 @@
 #define QSPI_W25Q64_SIZE       0x800000UL   /* 8MB */
 
 /* QSPI Flash layout offsets */
-#define OTA_ADDR_CONFIG        0x000000UL
-#define OTA_ADDR_APP_A         0x004000UL
-#define OTA_ADDR_APP_B         0x0FC000UL
-#define OTA_ADDR_BOOT_META     0x1F8000UL
+/* Must match Core/Inc/ota_update.h */
+#define OTA_ADDR_CONFIG        0x0FC000UL
+#define OTA_ADDR_APP_A         0x000000UL
+#define OTA_ADDR_APP_B         0x100000UL
+#define OTA_ADDR_BOOT_META     0x1FC000UL
 
 /* W25Q64 Commands */
 #define W25Q_CMD_WRITE_ENABLE  0x06
@@ -70,10 +71,8 @@ typedef struct {
  * FORWARD DECLARATIONS
  * =========================================================================== */
 
-static void SystemClock_Config(void);
-static void QSPI_Init(void);
+static uint32_t QSPI_Init(void);
 static void QSPI_MemoryMappedMode(void);
-static void MPU_Config(void);
 static uint32_t QSPI_ReadConfig(ota_config_t *cfg);
 static void LED_Init(void);
 static void LED_On(void);
@@ -82,257 +81,124 @@ static void LED_Blink(int count, int delay_ms);
 static void JumpToApp(uint32_t addr);
 
 /* ===========================================================================
- * REGISTER-LEVEL QSPI DRIVER (minimal, no HAL dependency)
+ * BOOT LOG on USART1 (PA9 TX, 115200 8N1). Runs on HSI 64 MHz = PCLK2 at reset.
  * =========================================================================== */
 
-#define QUADSPI_BASE  0xA0001000UL
-#define QSPI_CR       (*(volatile uint32_t *)(QUADSPI_BASE + 0x00))
-#define QSPI_DCR      (*(volatile uint32_t *)(QUADSPI_BASE + 0x04))
-#define QSPI_SR       (*(volatile uint32_t *)(QUADSPI_BASE + 0x08))
-#define QSPI_FCR      (*(volatile uint32_t *)(QUADSPI_BASE + 0x0C))
-#define QSPI_DLR      (*(volatile uint32_t *)(QUADSPI_BASE + 0x10))
-#define QSPI_CCR      (*(volatile uint32_t *)(QUADSPI_BASE + 0x14))
-#define QSPI_AR       (*(volatile uint32_t *)(QUADSPI_BASE + 0x18))
-#define QSPI_ABR      (*(volatile uint32_t *)(QUADSPI_BASE + 0x1C))
-#define QSPI_DR       (*(volatile uint32_t *)(QUADSPI_BASE + 0x20))
-#define QSPI_PSMKR    (*(volatile uint32_t *)(QUADSPI_BASE + 0x24))
-#define QSPI_PSMAR    (*(volatile uint32_t *)(QUADSPI_BASE + 0x28))
-#define QSPI_PIR      (*(volatile uint32_t *)(QUADSPI_BASE + 0x2C))
-
-/* QSPI_CR bits */
-#define QSPI_CR_EN        (1UL << 0)
-#define QSPI_CR_ABORT     (1UL << 1)
-#define QSPI_CR_DMAEN     (1UL << 2)
-#define QSPI_CR_TCEN      (1UL << 3)
-#define QSPI_CR_SSHIFT    (1UL << 10)
-#define QSPI_CR_FTHRES_1  (0UL << 8)
-
-/* QSPI_SR bits */
-#define QSPI_SR_BUSY      (1UL << 5)
-#define QSPI_SR_TCF       (1UL << 1)
-#define QSPI_SR_FLEVEL    (0UL << 12)
-
-/* QSPI_CCR bits */
-#define QSPI_CCR_IMODE_1   (1UL << 8)
-#define QSPI_CCR_ADMODE_1  (1UL << 10)
-#define QSPI_CCR_ADSIZE_24 ((2UL) << 12)
-#define QSPI_CCR_DMODE_1   (1UL << 16)
-#define QSPI_CCR_FMODE_1   (1UL << 26)   /* Memory-mapped mode */
-#define QSPI_CCR_FMODE_0   (0UL << 26)   /* Indirect mode */
-
-static void qspi_delay(volatile uint32_t count)
+static void pin_af(GPIO_TypeDef *g, uint32_t pin, uint32_t af)
 {
-    while (count--) __asm__("nop");
+    g->MODER = (g->MODER & ~(3UL << (pin * 2))) | (2UL << (pin * 2));
+    g->OSPEEDR |= 3UL << (pin * 2);
+    g->AFR[pin >> 3] = (g->AFR[pin >> 3] & ~(0xFUL << ((pin & 7) * 4))) | (af << ((pin & 7) * 4));
 }
 
-static void qspi_send_cmd(uint32_t instruction, uint32_t addr_mode, uint32_t addr,
-                           uint32_t data_mode, uint32_t dummy, uint32_t nbdata)
+static void log_init(void)
 {
-    /* Wait for previous operation */
-    while (QSPI_SR & QSPI_SR_BUSY);
+    RCC->AHB4ENR |= RCC_AHB4ENR_GPIOAEN;
+    RCC->APB2ENR |= RCC_APB2ENR_USART1EN;
+    (void)RCC->APB2ENR;
+    pin_af(GPIOA, 9, 7);
+    USART1->BRR = 64000000UL / 115200UL;
+    USART1->CR1 = USART_CR1_TE | USART_CR1_UE;
+}
 
-    /* Clear transfer complete flag */
-    QSPI_FCR = QSPI_SR_TCF;
-
-    /* Set data length */
-    QSPI_DLR = nbdata;
-
-    /* Set command register */
-    QSPI_CCR = instruction |
-               addr_mode |
-               (QSPI_CCR_ADSIZE_24 & (2UL << 12)) |
-               data_mode |
-               (dummy << 18) |
-               QSPI_CCR_FMODE_0;
-
-    /* Set address if needed */
-    if (addr_mode) {
-        QSPI_AR = addr;
+static void log_str(const char *s)
+{
+    while (*s) {
+        while (!(USART1->ISR & USART_ISR_TXE_TXFNF)) {}
+        USART1->TDR = (uint8_t)*s++;
     }
 }
 
-static void qspi_read_data(uint8_t *data, uint32_t len)
+static void log_hex(uint32_t v)
 {
+    char b[11] = "0x";
+    for (int i = 0; i < 8; i++) b[2 + i] = "0123456789ABCDEF"[(v >> (28 - 4 * i)) & 0xF];
+    b[10] = 0;
+    log_str(b);
+}
+
+/* ===========================================================================
+ * QSPI (W25Q64, 1-line SPI). CMSIS QUADSPI at 0x52005000.
+ * Pins as CubeMX: PB2 CLK, PB6 NCS (AF10), PD11 IO0, PD12 IO1, PE2 IO2, PD13 IO3 (AF9).
+ * =========================================================================== */
+
+#define QSPI_TIMEOUT        1000000UL
+/* 1-line instruction / 24-bit 1-line address / 1-line data */
+#define CCR_INSTR(i)        ((uint32_t)(i) | QUADSPI_CCR_IMODE_0)
+#define CCR_ADDR24          (QUADSPI_CCR_ADMODE_0 | QUADSPI_CCR_ADSIZE_1)
+#define CCR_DATA            QUADSPI_CCR_DMODE_0
+#define CCR_INDIRECT_READ   QUADSPI_CCR_FMODE_0
+#define CCR_MEMORY_MAPPED   QUADSPI_CCR_FMODE
+
+static int qspi_wait_idle(void)
+{
+    for (uint32_t t = QSPI_TIMEOUT; t; t--)
+        if (!(QUADSPI->SR & QUADSPI_SR_BUSY)) return 0;
+    return -1;
+}
+
+/* Indirect read of len bytes (len 0 = instruction only, as a write). */
+static int qspi_xfer_read(uint32_t ccr, uint32_t addr, uint8_t *data, uint32_t len)
+{
+    if (qspi_wait_idle()) return -1;
+    QUADSPI->FCR = QUADSPI_FCR_CTCF;
+    if (len) QUADSPI->DLR = len - 1;       /* DLR holds byte count - 1 */
+    QUADSPI->CCR = ccr;
+    if (ccr & QUADSPI_CCR_ADMODE) QUADSPI->AR = addr;
     for (uint32_t i = 0; i < len; i++) {
-        while (QSPI_SR & QSPI_SR_BUSY);
-        data[i] = (uint8_t)(QSPI_DR & 0xFF);
+        uint32_t t = QSPI_TIMEOUT;
+        while (!(QUADSPI->SR & QUADSPI_SR_FLEVEL) && --t) {}
+        if (!t) return -1;
+        data[i] = *(volatile uint8_t *)&QUADSPI->DR;
     }
+    return qspi_wait_idle();
 }
 
-static int qspi_read_jedec(uint8_t *mfr, uint8_t *type, uint8_t *cap)
+static uint32_t QSPI_Init(void)
 {
-    uint8_t id[3];
-    qspi_send_cmd(W25Q_CMD_JEDEC_ID, 0, 0, QSPI_CCR_DMODE_1, 0, 3);
-    qspi_read_data(id, 3);
-    *mfr = id[0];
-    *type = id[1];
-    *cap = id[2];
-    return 0;
-}
-
-static int qspi_read(uint32_t addr, uint8_t *data, uint32_t len)
-{
-    qspi_send_cmd(W25Q_CMD_READ_DATA, QSPI_CCR_ADMODE_1, addr, QSPI_CCR_DMODE_1, 0, len);
-    qspi_read_data(data, len);
-    return 0;
-}
-
-/* ===========================================================================
- * SYSTEM CLOCK (HSE 25MHz → PLL → 480MHz)
- * Same as CubeMX-generated SystemClock_Config
- * =========================================================================== */
-
-static void SystemClock_Config(void)
-{
-    /* Enable PWR clock */
-    RCC->APB1HENR |= RCC_APB1HENR_CRSEN;
-    PWR->CR3 |= PWR_CR3_LDOEN;
-    while (!(PWR->CSR1 & PWR_CSR1_ACTVOSRDY));
-
-    /* Set voltage scaling to Scale 0 */
-    PWR->D3CR = (PWR->D3CR & ~PWR_D3CR_VOS) | (3UL << PWR_D3CR_VOS_Pos);
-    while (!(PWR->CSR1 & PWR_CSR1_ACTVOSRDY));
-
-    /* Enable HSE */
-    RCC->CR |= RCC_CR_HSEON;
-    while (!(RCC->CR & RCC_CR_HSERDY));
-
-    /* Configure PLL: HSE 25MHz → 480MHz */
-    RCC->PLLCKSELR = (RCC->PLLCKSELR & ~(RCC_PLLCKSELR_PLLSRC | RCC_PLLCKSELR_DIVM1)) |
-                     (RCC_PLLCKSELR_PLLSRC_HSE | (5UL << RCC_PLLCKSELR_DIVM1_Pos));
-
-    RCC->PLLCFGR = (RCC->PLLCFGR & ~(RCC_PLLCFGR_PLL1RGE | RCC_PLLCFGR_DIVP1EN | RCC_PLLCFGR_DIVQ1EN | RCC_PLLCFGR_DIVR1EN)) |
-                   (RCC_PLLCFGR_PLL1RGE_2 |
-                    RCC_PLLCFGR_DIVP1EN | RCC_PLLCFGR_DIVQ1EN | RCC_PLLCFGR_DIVR1EN);
-
-    RCC->PLL1DIVR = ((192UL - 1UL) << RCC_PLL1DIVR_N1_Pos) |
-                    ((2UL - 1UL) << RCC_PLL1DIVR_P1_Pos) |
-                    ((2UL - 1UL) << RCC_PLL1DIVR_Q1_Pos) |
-                    ((2UL - 1UL) << RCC_PLL1DIVR_R1_Pos);
-
-    RCC->PLL1FRACR = 0;
-
-    /* Enable PLL1 */
-    RCC->CR |= RCC_CR_PLL1ON;
-    while (!(RCC->CR & RCC_CR_PLL1RDY));
-
-    /* Configure flash latency for 480MHz */
-    FLASH->ACR = (FLASH->ACR & ~FLASH_ACR_LATENCY) |
-                 (4UL << FLASH_ACR_LATENCY_Pos) |
-                 (2UL << FLASH_ACR_WRHIGHFREQ_Pos);
-
-    /* Configure bus clocks: HPRE=/1, D1CPRE=/1, D2PPRE1=/2, D2PPRE2=/2 */
-    RCC->D1CFGR = (RCC->D1CFGR & ~(RCC_D1CFGR_HPRE | RCC_D1CFGR_D1CPRE | RCC_D1CFGR_D1PPRE)) |
-                  (RCC_D1CFGR_HPRE_DIV1 | RCC_D1CFGR_D1CPRE_DIV1 | RCC_D1CFGR_D1PPRE_DIV2);
-
-    RCC->D2CFGR = (RCC->D2CFGR & ~(RCC_D2CFGR_D2PPRE1 | RCC_D2CFGR_D2PPRE2)) |
-                  (RCC_D2CFGR_D2PPRE1_DIV2 | RCC_D2CFGR_D2PPRE2_DIV2);
-
-    RCC->D3CFGR = (RCC->D3CFGR & ~RCC_D3CFGR_D3PPRE) |
-                  RCC_D3CFGR_D3PPRE_DIV2;
-
-    /* Set PLL as system clock */
-    RCC->CFGR = (RCC->CFGR & ~RCC_CFGR_SW) | RCC_CFGR_SW_PLL1;
-    while ((RCC->CFGR & RCC_CFGR_SWS) != RCC_CFGR_SWS_PLL1);
-
-    SystemCoreClock = 480000000UL;
-}
-
-/* ===========================================================================
- * QSPI INIT (register-level)
- * =========================================================================== */
-
-static void QSPI_Init(void)
-{
-    /* Enable QSPI clock (on AHB3 bus) */
+    RCC->AHB4ENR |= RCC_AHB4ENR_GPIOBEN | RCC_AHB4ENR_GPIODEN | RCC_AHB4ENR_GPIOEEN;
     RCC->AHB3ENR |= RCC_AHB3ENR_QSPIEN;
-    qspi_delay(100);
-
-    /* Enable reset */
     RCC->AHB3RSTR |= RCC_AHB3RSTR_QSPIRST;
-    qspi_delay(10);
     RCC->AHB3RSTR &= ~RCC_AHB3RSTR_QSPIRST;
-    qspi_delay(100);
+    (void)RCC->AHB3ENR;
 
-    /* Disable QSPI */
-    QSPI_CR &= ~QSPI_CR_EN;
+    pin_af(GPIOB, 2, 9);
+    pin_af(GPIOB, 6, 10);
+    GPIOB->PUPDR = (GPIOB->PUPDR & ~(3UL << 12)) | (1UL << 12);  /* NCS idle high */
+    pin_af(GPIOD, 11, 9);
+    pin_af(GPIOD, 12, 9);
+    pin_af(GPIOD, 13, 9);
+    pin_af(GPIOE, 2, 9);
 
-    /* Configure: prescaler=255, CS high time=1, flash size=23 (8MB = 2^23) */
-    QSPI_DCR = ((255UL) << 24) |     /* CS high time */
-               (23UL << 16) |        /* Flash size: 2^(23+1) = 16MB, but W25Q64 is 8MB */
-               (1UL << 8) |          /* Sample shift */
-               0UL;                  /* Clock mode 0 */
+    /* Kernel clock = HCLK3. /6: 10.7 MHz on HSI here, 40 MHz once the app sets HCLK to
+     * 240 MHz -- both under the 50 MHz limit of the 0x03 READ used for XIP. */
+    QUADSPI->CR = (5UL << QUADSPI_CR_PRESCALER_Pos) | QUADSPI_CR_SSHIFT;
+    QUADSPI->DCR = (22UL << QUADSPI_DCR_FSIZE_Pos) | (1UL << QUADSPI_DCR_CSHT_Pos); /* 8 MB */
+    QUADSPI->CR |= QUADSPI_CR_EN;
 
-    /* Enable QSPI */
-    QSPI_CR |= QSPI_CR_EN;
-    qspi_delay(100);
+    /* MCU reset does not reset the flash: the external loader can leave it in continuous-read
+     * or QPI mode, where it ignores 1-line commands (JEDEC reads 0). Mode-bit reset (0xFF),
+     * then Enable Reset + Reset (0x66/0x99) on 4 lines and on 1 line, then wait tRST. */
+    (void)qspi_xfer_read(0xFFUL | QUADSPI_CCR_IMODE, 0, 0, 0);
+    (void)qspi_xfer_read(0x66UL | QUADSPI_CCR_IMODE, 0, 0, 0);
+    (void)qspi_xfer_read(0x99UL | QUADSPI_CCR_IMODE, 0, 0, 0);
+    (void)qspi_xfer_read(CCR_INSTR(0xFF), 0, 0, 0);
+    (void)qspi_xfer_read(CCR_INSTR(0x66), 0, 0, 0);
+    (void)qspi_xfer_read(CCR_INSTR(0x99), 0, 0, 0);
+    for (volatile int i = 0; i < 2000; i++) {}  /* tRST = 30 us */
 
-    /* Release from power-down */
-    qspi_send_cmd(W25Q_CMD_RELEASE_PD, 0, 0, QSPI_CCR_DMODE_1, 0, 0);
-    qspi_delay(1000);
-
-    /* Read JEDEC ID to verify */
-    uint8_t mfr, type, cap;
-    qspi_read_jedec(&mfr, &type, &cap);
-    /* mfr should be 0xEF for Winbond */
+    uint8_t id[3] = {0};
+    (void)qspi_xfer_read(CCR_INSTR(W25Q_CMD_RELEASE_PD), 0, 0, 0);
+    for (volatile int i = 0; i < 1000; i++) {}  /* tRES1 = 3 us */
+    if (qspi_xfer_read(CCR_INSTR(W25Q_CMD_JEDEC_ID) | CCR_DATA | CCR_INDIRECT_READ, 0, id, 3))
+        return 0;
+    return ((uint32_t)id[0] << 16) | ((uint32_t)id[1] << 8) | id[2];
 }
 
 static void QSPI_MemoryMappedMode(void)
 {
-    /* Exit any ongoing operation */
-    while (QSPI_SR & QSPI_SR_BUSY);
-    QSPI_CR &= ~QSPI_CR_EN;
-    qspi_delay(10);
-
-    /* Re-enable */
-    QSPI_CR |= QSPI_CR_EN;
-    qspi_delay(10);
-
-    /* Configure memory-mapped mode */
-    QSPI_DLR = 0; /* Not used in memory-mapped */
-
-    QSPI_CCR = (W25Q_CMD_READ_DATA) |        /* Instruction */
-               (QSPI_CCR_ADMODE_1) |          /* Address mode: 1-line */
-               (QSPI_CCR_ADSIZE_24) |         /* Address size: 24-bit */
-               (QSPI_CCR_DMODE_1) |           /* Data mode: 1-line */
-               (0UL << 18) |                   /* Dummy cycles */
-               (QSPI_CCR_FMODE_1);            /* Mode: memory-mapped */
-
-    QSPI_AR = 0x000000;  /* Start address */
-
-    /* Enable memory-mapped mode */
-    QSPI_CR |= (1UL << 3);  /* TCEN: timeout enable */
-}
-
-/* ===========================================================================
- * MPU CONFIG (allow execution from QSPI region)
- * =========================================================================== */
-
-static void MPU_Config(void)
-{
-    /* Disable MPU */
-    __DMB();
-    MPU->CTRL = 0;
-
-    /* Region 0: QSPI memory-mapped (0x90000000, 8MB, Device memory, execute) */
-    MPU->RNR = 0;
-    MPU->RBAR = (QSPI_BASE_ADDR & 0xFFFFFFE0UL) | 0UL;  /* Region 0 */
-    MPU->RASR = (1UL << 0)  |       /* Enable region */
-                (18UL << 1) |       /* Size: 2^(18+1) = 512KB... need to calculate */
-                (1UL << 3) |        /* TEX=001, Cacheable */
-                (0UL << 6) |        /* Not shareable */
-                (1UL << 8) |        /* Not shareable */
-                (0UL << 12) |       /* Not shareable */
-                (1UL << 16) |       /* Read-only */
-                (1UL << 17) |       /* Read-only */
-                (1UL << 19);        /* Execute never = 0 (allow execute) */
-
-    /* Enable MPU */
-    MPU->CTRL = (1UL << 0) |   /* MPU enable */
-                (1UL << 1);     /* Privileged access default */
-
-    __DSB();
-    __ISB();
+    (void)qspi_wait_idle();
+    QUADSPI->CCR = CCR_INSTR(W25Q_CMD_READ_DATA) | CCR_ADDR24 | CCR_DATA | CCR_MEMORY_MAPPED;
 }
 
 /* ===========================================================================
@@ -370,7 +236,9 @@ static void LED_Blink(int count, int delay_ms)
 
 static uint32_t QSPI_ReadConfig(ota_config_t *cfg)
 {
-    qspi_read(OTA_ADDR_CONFIG, (uint8_t *)cfg, sizeof(ota_config_t));
+    if (qspi_xfer_read(CCR_INSTR(W25Q_CMD_READ_DATA) | CCR_ADDR24 | CCR_DATA | CCR_INDIRECT_READ,
+                       OTA_ADDR_CONFIG, (uint8_t *)cfg, sizeof(ota_config_t)))
+        return 0;
     return cfg->magic;
 }
 
@@ -403,6 +271,9 @@ static void JumpToApp(uint32_t app_addr)
     /* Set vector table offset (to application in QSPI) */
     SCB->VTOR = app_addr;
 
+    /* PRIMASK survives the jump: the app's HAL_Delay (SD init, ...) would wait forever */
+    __enable_irq();
+
     /* Set stack pointer */
     __set_MSP(sp);
 
@@ -422,19 +293,35 @@ int main(void)
 {
     /* Enable FPU and I-Cache */
     SCB->CPACR |= ((3UL << 10*2) | (3UL << 11*2));  /* CP10/CP11 full access */
-    SCB->CCR |= (1UL << 17);  /* I-Cache enable */
     __DSB();
     __ISB();
+    /* Invalidates before enabling: the I-cache holds random lines after reset, and setting
+     * CCR.IC directly made the first fetches return garbage (IBUSERR on the bench board). */
+    SCB_EnableICache();
 
     /* Init LED for status indication */
     LED_Init();
     LED_Blink(3, 100);  /* 3 quick blinks = bootloader running */
 
-    /* Configure system clock: HSE 25MHz → PLL → 480MHz */
-    SystemClock_Config();
+    /* Stay on HSI 64 MHz: the app's HAL SystemClock_Config refuses to touch a PLL that is
+     * already the system clock with different dividers (-> Error_Handler before any UART). */
 
-    /* Init QSPI W25Q64 */
-    QSPI_Init();
+    log_init();
+    log_str("\r\n[BOOT] start\r\n");
+
+    /* Init QSPI W25Q64 (JEDEC ID 0xEF4017) */
+    uint32_t jedec = QSPI_Init();
+    log_str("[BOOT] QSPI JEDEC ");
+    log_hex(jedec);
+    /* JEDEC capacity byte = log2(bytes). Put it in DCR.FSIZE so the app can read the size
+     * without leaving memory-mapped mode. 24-bit READ: 64 KB..16 MB only. */
+    uint32_t cap = jedec & 0xFF;
+    if (cap >= 0x10 && cap <= 0x18) {
+        QUADSPI->DCR = (QUADSPI->DCR & ~QUADSPI_DCR_FSIZE) | ((cap - 1) << QUADSPI_DCR_FSIZE_Pos);
+        log_str(" size ");
+        log_hex(1UL << cap);
+    }
+    log_str("\r\n");
 
     /* Read OTA config from QSPI */
     ota_config_t config;
@@ -452,8 +339,8 @@ int main(void)
         LED_Blink(1, 200);  /* 1 blink = bank A */
     }
 
-    /* Configure MPU for XIP execution from QSPI */
-    MPU_Config();
+    /* No MPU here: the default memory map already allows XIP at 0x90000000, and the
+     * app's MPU_Config sets its own regions. */
 
     /* Configure QSPI in memory-mapped mode */
     QSPI_MemoryMappedMode();
@@ -461,8 +348,18 @@ int main(void)
     /* Small delay for memory-mapped mode to settle */
     for (volatile int i = 0; i < 10000; i++) __asm__("nop");
 
+    log_str("[BOOT] jump ");
+    log_hex(app_addr);
+    log_str(" SP ");
+    log_hex(*(volatile uint32_t *)app_addr);
+    log_str(" PC ");
+    log_hex(*(volatile uint32_t *)(app_addr + 4));
+    log_str("\r\n");
+    while (!(USART1->ISR & USART_ISR_TC)) {}
+
     /* Jump to application */
     JumpToApp(app_addr);
+    log_str("[BOOT] no valid app\r\n");
 
     /* If we reach here, boot failed - blink LED rapidly */
     while (1) {

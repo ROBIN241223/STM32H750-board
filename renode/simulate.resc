@@ -12,9 +12,9 @@ showAnalyzer sysbus.usart1
 # Show ROS2 console (USART2 - ROS2 bridge)
 showAnalyzer sysbus.usart2
 
-# Load application ELF into QSPI (app runs at 0x90004000, after the OTA config sector)
+# Load application ELF into QSPI (app A runs at 0x90000000; OTA config is at 0x900FC000)
 sysbus LoadELF @build/STM32H750.elf
-cpu VectorTableOffset 0x90004000
+cpu VectorTableOffset 0x90000000
 
 # Wait then start simulation
 emulation RunFor "0.1"

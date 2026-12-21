@@ -219,6 +219,9 @@ static void advance(fc_mission_t *mission)
  * Sharp turns (> 150 deg) and every other item still stop on the point. */
 #define FC_MISSION_BLEND_M        1.5f
 #define FC_MISSION_BLEND_MAX_TURN 2.6f   /* rad, ~150 deg */
+#define FC_MISSION_STOP_LAG_S     0.45f  /* s, the vehicle's velocity response: it is still moving this long after the reference stops */
+#define FC_MISSION_BLEND_MIN_V    0.3f   /* m/s, slowest corner speed */
+#define FC_MISSION_CORNER_ACC     2.5f   /* m/s^2 sideways in a corner (smooth_xy allows acc_xy + 1) */
 
 typedef struct {
     float p0[2];
@@ -276,7 +279,17 @@ static bool corner_geom(const fc_mission_config_t *config, const fc_mission_t *m
     if (turn > FC_MISSION_BLEND_MAX_TURN) {
         return false;
     }
-    float b = fminf(FC_MISSION_BLEND_M, 0.45f * lb);
+    float b = FC_MISSION_BLEND_M;
+    if (it->p3 > 0.0f) {
+        /* the curve strays at most b*sin(turn/2)/2 off the legs: spend the
+         * route's clearance above the hard limit on a wider, faster turn */
+        const float s = sinf(0.5f * turn);
+        const float spare = it->p3 - FC_MISSION_CORNER_CLEAR_M;
+        if ((s > 1e-3f) && (spare > 0.0f)) {
+            b = fmaxf(b, fminf(FC_MISSION_BLEND_MAX_M, 2.0f * spare / s));
+        }
+    }
+    b = fminf(b, 0.45f * lb);
     if (la < b) { b = la; }                     /* already inside: start the curve here */
     cg->p0[0] = it->x - ax / la * b;
     cg->p0[1] = it->y - ay / la * b;
@@ -285,9 +298,9 @@ static bool corner_geom(const fc_mission_config_t *config, const fc_mission_t *m
     cg->v = fminf(item_speed(config, mission, it), item_speed(config, mission, nx));
     if (turn > 1e-3f) {
         const float r = b / tanf(0.5f * turn);
-        cg->v = fminf(cg->v, sqrtf(config->acc_xy * r));
+        cg->v = fminf(cg->v, sqrtf(fmaxf(config->acc_xy, FC_MISSION_CORNER_ACC) * r));
     }
-    if (cg->v < 0.3f) { cg->v = 0.3f; }
+    if (cg->v < FC_MISSION_BLEND_MIN_V) { cg->v = FC_MISSION_BLEND_MIN_V; }
     return true;
 }
 
@@ -303,6 +316,31 @@ static bool blend_step(const fc_mission_config_t *config, fc_mission_t *mission,
                              (mission->ref_y - py) * (mission->ref_y - py));
     if (lead > FC_MISSION_LEASH_M) {          /* wait for the vehicle */
         mission->ref_v = fmaxf(0.0f, mission->ref_v - 2.0f * config->acc_xy * dt);
+    } else {
+        /* caught up after a wait: back up to the curve's speed (sqrt(a r), as
+         * corner_geom set it) - it used to stop at BLEND_MIN_V and crawl */
+        const float ax = cx - mission->blend_p0[0];
+        const float ay = cy - mission->blend_p0[1];
+        const float bx = mission->blend_p2[0] - cx;
+        const float by = mission->blend_p2[1] - cy;
+        const float la = hypotf(ax, ay);
+        const float lb = hypotf(bx, by);
+        float v_c = fminf(item_speed(config, mission, it),
+                          ((mission->index + 1U) < mission->count)
+                              ? item_speed(config, mission, &mission->items[mission->index + 1U])
+                              : FC_MISSION_BLEND_MIN_V);
+        if ((la > 1e-3f) && (lb > 1e-3f)) {
+            const float c = fmaxf(-1.0f, fminf(1.0f, (ax * bx + ay * by) / (la * lb)));
+            const float half = 0.5f * acosf(c);
+            if (half > 1e-3f) {
+                v_c = fminf(v_c, sqrtf(fmaxf(config->acc_xy, FC_MISSION_CORNER_ACC) *
+                                       fminf(la, lb) / tanf(half)));
+            }
+        }
+        v_c = fmaxf(v_c, FC_MISSION_BLEND_MIN_V);
+        if (mission->ref_v < v_c) {
+            mission->ref_v = fminf(mission->ref_v + config->acc_xy * dt, v_c);
+        }
     }
     float t = mission->blend_t;
     float dx = 2.0f * (1.0f - t) * (cx - mission->blend_p0[0]) + 2.0f * t * (mission->blend_p2[0] - cx);
@@ -356,6 +394,16 @@ static float move_ref(const fc_mission_config_t *config, fc_mission_t *mission,
     const float lead = sqrtf((mission->ref_x - px) * (mission->ref_x - px) +
                              (mission->ref_y - py) * (mission->ref_y - py));
     if (lead > FC_MISSION_LEASH_M) { v_cap = 0.0f; }
+    if (v_end <= 0.0f) {
+        /* stop point: the vehicle trails the reference and the position loop
+         * adds ~kp * lead to catch up; keep that sum within what the VEHICLE can
+         * still stop from on its own remaining distance (it came in at 3 m/s
+         * behind a 2.25 m/s reference and overshot 1 m towards a tower) */
+        const float d_veh = sqrtf((gx - px) * (gx - px) + (gy - py) * (gy - py));
+        /* floor: a vehicle held off its goal (a wall) must not freeze the reference */
+        const float d_brake = fmaxf(d_veh - mission->ref_v * FC_MISSION_STOP_LAG_S, 0.0f);
+        v_cap = fminf(v_cap, fmaxf(sqrtf(2.0f * acc * d_brake) - lead, FC_MISSION_BLEND_MIN_V));
+    }
 
     if (mission->ref_v < v_cap) {
         mission->ref_v = fminf(mission->ref_v + acc * dt, v_cap);
@@ -495,7 +543,14 @@ static bool update_raw(const fc_mission_config_t *config, fc_mission_t *mission,
         if (mission->loiter_stage == FC_MISSION_LOITER_APPROACH) {
             const float ex = cx + radius * cosf(mission->phi0);
             const float ey = cy + radius * sinf(mission->phi0);
+            /* no faster than the circle: the vehicle stops on it anyway, and the
+             * way in heads at the centre - often the obstacle orbited (it cut
+             * 1 m in towards a tower from 3 m/s) */
+            const float cap_save = mission->speed_cap;
+            const float v_circ = fmaxf(radius * om, FC_MISSION_BLEND_MIN_V);
+            mission->speed_cap = (cap_save > 0.1f) ? fminf(cap_save, v_circ) : v_circ;
             const float rem = move_ref(config, mission, ex, ey, px, py, dt, 0.0f, &vx, &vy);
+            mission->speed_cap = cap_save;
             sp->position_ned[0] = mission->ref_x;
             sp->position_ned[1] = mission->ref_y;
             const float dxy = sqrtf((ex - px) * (ex - px) + (ey - py) * (ey - py));

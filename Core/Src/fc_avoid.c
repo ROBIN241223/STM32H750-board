@@ -50,6 +50,8 @@ void FC_Avoid_Init(fc_avoid_t *avoid, float horizon_m)
     avoid->cp_v_allow = -1.0f;
     avoid->floor_alt = NAN;
     avoid->floor_hold_s = 0.0f;
+    avoid->stuck_s = 0.0f;
+    avoid->stuck_replans = 0U;
     FC_Mpc_Reset();
 }
 
@@ -157,6 +159,27 @@ static void make_room(fc_mission_t *m, uint32_t need)
     }
 }
 
+/* lowest clearance on the route within FC_MISSION_BLEND_MAX_M of point k:
+ * how far fc_mission may round that corner off the route (item p3) */
+static float corner_clear(const float *pts, int n_pts, int k)
+{
+    float c = FC_Planner_Distance(pts[2 * k], pts[2 * k + 1], NULL, NULL);
+    for (int j = k - 1; j <= k + 1; j += 2) {
+        if ((j < 0) || (j >= n_pts)) {
+            continue;
+        }
+        const float dn = pts[2 * j] - pts[2 * k];
+        const float de = pts[2 * j + 1] - pts[2 * k + 1];
+        const float len = hypotf(dn, de);
+        const float reach = fminf(len, FC_MISSION_BLEND_MAX_M);
+        for (float d = 0.25f; d <= reach; d += 0.25f) {
+            c = fminf(c, FC_Planner_Distance(pts[2 * k] + dn / len * d,
+                                             pts[2 * k + 1] + de / len * d, NULL, NULL));
+        }
+    }
+    return c;
+}
+
 /* insert the planned points (all but the last, which is the goal item itself)
  * as detour waypoints before `index` */
 static uint32_t insert_detours(fc_mission_t *m, uint32_t index, const float *pts, int n_pts,
@@ -170,7 +193,7 @@ static uint32_t insert_detours(fc_mission_t *m, uint32_t index, const float *pts
         index -= before - m->index;             /* items before it may have gone */
     }
     for (int k = 0; k < n; k++) {
-        fc_mission_item_t it = { FC_MISSION_NAV_WAYPOINT, 0.0f, 0.0f, 0.0f, NAN,
+        fc_mission_item_t it = { FC_MISSION_NAV_WAYPOINT, 0.0f, 0.0f, corner_clear(pts, n_pts, k), NAN,
                                  pts[2 * k], pts[2 * k + 1], alt, FC_MISSION_ITEM_DETOUR };
         if (FC_Mission_Insert(m, index + inserted, &it)) {
             inserted++;
@@ -331,6 +354,8 @@ static bool mpc_route(fc_avoid_t *avoid, fc_mission_t *m, const fc_estimator_sta
     return true;
 }
 
+static float route_clear_ahead(const fc_mission_t *m, float pn, float pe, float look);
+
 uint32_t FC_Avoid_Update(fc_avoid_t *avoid, fc_mission_t *m,
                          const fc_estimator_state_t *state, float dt)
 {
@@ -381,14 +406,19 @@ uint32_t FC_Avoid_Update(fc_avoid_t *avoid, fc_mission_t *m,
     /* tight passage: slow down, whichever planner made the route */
     /* also where the vehicle will be in FC_AVOID_TIGHT_LOOK_S: braking starts
      * before the passage, not at its mouth */
-    const float clear_here = fminf(
-        FC_Planner_Distance(state->pos_ned[0], state->pos_ned[1], NULL, NULL),
-        FC_Planner_Distance(state->pos_ned[0] + FC_AVOID_TIGHT_LOOK_S * state->vel_ned[0],
-                            state->pos_ned[1] + FC_AVOID_TIGHT_LOOK_S * state->vel_ned[1], NULL, NULL));
-    if (clear_here < FC_AVOID_TIGHT_IN_M) {
-        m->speed_cap = FC_MISSION_SLOW_SPEED;
-    } else if (clear_here > FC_AVOID_TIGHT_OUT_M) {
+    /* ahead along the route, not along the velocity: straight on from a
+     * corner is often the wall the route turns away from */
+    const float clear_here = route_clear_ahead(m, state->pos_ned[0], state->pos_ned[1],
+                                               FC_AVOID_TIGHT_LOOK_S *
+                                               hypotf(state->vel_ned[0], state->vel_ned[1]));
+    /* graded, not on/off: a route on the 1.5 m margin used to crawl at the
+     * slow speed all along a wall, and each switch braked or surged */
+    if (clear_here >= FC_AVOID_TIGHT_OUT_M) {
         m->speed_cap = 0.0f;
+    } else {
+        const float f = fmaxf(0.0f, (clear_here - FC_AVOID_TIGHT_IN_M) /
+                                    (FC_AVOID_TIGHT_OUT_M - FC_AVOID_TIGHT_IN_M));
+        m->speed_cap = FC_MISSION_SLOW_SPEED + f * (FC_AVOID_TIGHT_VMAX - FC_MISSION_SLOW_SPEED);
     }
     if (m->paused != 0U) {
         if (avoid->waiting == 0U) {
@@ -397,6 +427,31 @@ uint32_t FC_Avoid_Update(fc_avoid_t *avoid, fc_mission_t *m,
             avoid->status = FC_AVOID_WAITING;
         }
         return avoid->status;
+    }
+    /* the collision prevention holds the vehicle still while the route looks
+     * clear on the inflated map (seen in Gazebo: hovering for minutes at a 3 m
+     * doorway): treat the leg as blocked */
+    const float v_now = hypotf(state->vel_ned[0], state->vel_ned[1]);
+    if ((avoid->cp_v_allow >= 0.0f) && (avoid->cp_v_allow < FC_AVOID_STUCK_V) && (v_now < FC_AVOID_STUCK_V)) {
+        avoid->stuck_s += dt;
+    } else {
+        avoid->stuck_s = 0.0f;
+        if (v_now > 1.0f) {
+            avoid->stuck_replans = 0U;
+        }
+    }
+    bool forced = false;
+    if (avoid->stuck_s >= FC_AVOID_STUCK_S) {
+        avoid->stuck_s = 0.0f;
+        if (++avoid->stuck_replans > FC_AVOID_STUCK_MAX) {
+            avoid->stuck_replans = 0U;
+            FC_Mission_Pause(m, true);
+            avoid->waiting = 1U;
+            avoid->status = FC_AVOID_BLOCKED;
+            return avoid->status;
+        }
+        forced = true;
+        avoid->timer_s = avoid->check_period_s;
     }
     avoid->timer_s += dt;
     if (avoid->timer_s < avoid->check_period_s) {
@@ -423,13 +478,16 @@ uint32_t FC_Avoid_Update(fc_avoid_t *avoid, fc_mission_t *m,
     while ((g < m->count) && is_detour(&m->items[g])) {
         g++;
     }
-    float gn;
-    float ge;
-    float galt;
+    float gn = 0.0f;
+    float ge = 0.0f;
+    float galt = 0.0f;
     const bool have_goal = (g < m->count) && leg_goal(m, g, &gn, &ge, &galt);
     avoid->level_alt = (have_goal && ((m->items[g].flags & FC_MISSION_ITEM_LEVEL) != 0U)) ?
                        m->items[g].z : NAN;
-    if (avoid->mpc != 0U) {
+    if (forced) {
+        avoid->mpc = 0U;                        /* fresh route from here, whatever made the last one */
+        avoid->rrt = 0U;
+    } else if (avoid->mpc != 0U) {
         /* receding horizon: leave the MPC when the way to the goal is open
          * again, else re-plan (grid search first, then the MPC) */
         if (have_goal && FC_Planner_PathClear(pn, pe, gn, ge, avoid->horizon_m)) {
@@ -687,6 +745,39 @@ static float free_length(float n, float e, float un, float ue)
     return FC_AVOID_LOOK_M;
 }
 
+/* smallest clearance on the route from (pn, pe) through the next points, over
+ * `look` metres (and at the vehicle itself) */
+static float route_clear_ahead(const fc_mission_t *m, float pn, float pe, float look)
+{
+    float c = FC_Planner_Distance(pn, pe, NULL, NULL);
+    float left = look;
+    for (uint32_t k = m->index; (k < m->count) && (left > 0.0f); k++) {
+        float gn;
+        float ge;
+        float galt;
+        if (!leg_goal(m, k, &gn, &ge, &galt)) {
+            break;
+        }
+        const float len = hypotf(gn - pn, ge - pe);
+        const float reach = fminf(len, left);
+        for (float d = 0.25f; d <= reach; d += 0.25f) {
+            c = fminf(c, FC_Planner_Distance(pn + (gn - pn) / len * d, pe + (ge - pe) / len * d, NULL, NULL));
+        }
+        left -= len;
+        pn = gn;
+        pe = ge;
+    }
+    return c;
+}
+
+/* fastest speed that still stops within L: v T + v^2 / (2 a) = L */
+static float brake_speed(float L)
+{
+    const float a = FC_AVOID_BRAKE_ACC;
+    const float T = FC_AVOID_BRAKE_DELAY_S;
+    return a * (sqrtf(T * T + 2.0f * L / a) - T);
+}
+
 void FC_Avoid_Constrain(fc_avoid_t *avoid, const fc_estimator_state_t *state,
                         fc_position_setpoint_t *sp, float kp_xy)
 {
@@ -708,27 +799,52 @@ void FC_Avoid_Constrain(fc_avoid_t *avoid, const fc_estimator_state_t *state,
     }
     const float un = vn / v;
     const float ue = ve / v;
-    float allow;
-    if (-state->pos_ned[2] < FC_AVOID_SENSE_ALT_M) {
-        allow = FC_AVOID_BLIND_SPEED;           /* no lidar scans down here */
-    } else {
-        /* v T + v^2 / (2 a) = L  ->  v = a (sqrt(T^2 + 2 L / a) - T) */
-        const float L = free_length(pn, pe, un, ue);
-        const float a = FC_AVOID_BRAKE_ACC;
-        const float T = FC_AVOID_BRAKE_DELAY_S;
-        allow = a * (sqrtf(T * T + 2.0f * L / a) - T);
-    }
+    const bool blind = -state->pos_ned[2] < FC_AVOID_SENSE_ALT_M;
+    float L = blind ? 0.0f : free_length(pn, pe, un, ue);
+    const float allow = blind ? FC_AVOID_BLIND_SPEED : brake_speed(L);   /* no lidar scans low down */
     if (v <= allow) {
         return;
     }
-    /* slow down along the same direction: hold the position here and command
-     * the allowed velocity (no position error left to add speed) */
+    float on = un * allow;
+    float oe = ue * allow;
+    float gn;
+    float ge;
+    const float d0 = blind ? 0.0f : FC_Planner_Distance(pn, pe, &gn, &ge);
+    const float vg = blind ? 0.0f : (vn * gn + ve * ge);  /* < 0: towards the nearest obstacle */
+    if (vg < 0.0f) {
+        /* sliding along a wall (PX4 collision prevention): brake only the part
+         * of the velocity towards it; the part along it is kept as far as that
+         * direction is free. Head-on nothing is left along it: a stop as before.
+         * The result is checked along its own direction like any command. */
+        const float tn = vn - vg * gn;
+        const float te = ve - vg * ge;
+        const float tl = sqrtf(tn * tn + te * te);
+        const float ts = (tl > 0.05f) ? fminf(tl, brake_speed(free_length(pn, pe, tn / tl, te / tl))) : 0.0f;
+        const float ns = fminf(-vg, brake_speed(fmaxf(d0 - FC_AVOID_STOP_M, 0.0f)));
+        float sn = ((tl > 0.05f) ? tn / tl * ts : 0.0f) - gn * ns;
+        float se = ((tl > 0.05f) ? te / tl * ts : 0.0f) - ge * ns;
+        float sl = sqrtf(sn * sn + se * se);
+        if (sl > 0.05f) {
+            const float lim = brake_speed(free_length(pn, pe, sn / sl, se / sl));
+            if (sl > lim) {
+                sn *= lim / sl;
+                se *= lim / sl;
+                sl = lim;
+            }
+            if (sl > allow) {
+                on = sn;
+                oe = se;
+            }
+        }
+    }
+    /* hold the position here and command the allowed velocity (no position
+     * error left to add speed) */
     avoid->cp_limited++;
-    avoid->cp_v_allow = allow;
+    avoid->cp_v_allow = sqrtf(on * on + oe * oe);
     sp->position_ned[0] = pn;
     sp->position_ned[1] = pe;
-    sp->velocity_ned[0] = un * allow;
-    sp->velocity_ned[1] = ue * allow;
+    sp->velocity_ned[0] = on;
+    sp->velocity_ned[1] = oe;
     sp->acceleration_ned[0] = 0.0f;
     sp->acceleration_ned[1] = 0.0f;
 }

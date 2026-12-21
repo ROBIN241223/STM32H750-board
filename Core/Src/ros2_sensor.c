@@ -9,6 +9,7 @@
 #include "FreeRTOS.h"
 #include "task.h"
 #include "cmsis_os2.h"
+#include <math.h>
 #include <string.h>
 
 /* ===========================================================================
@@ -20,6 +21,14 @@ extern ADC_HandleTypeDef hadc3;
 /* ===========================================================================
  * INITIALIZATION
  * =========================================================================== */
+
+/* last battery reading for other tasks (rf_link), NAN until the first one */
+static volatile float last_vbat_mv = NAN;
+
+float ROS2_Sensor_LastVbatMv(void)
+{
+    return last_vbat_mv;
+}
 
 void ROS2_Sensor_Init(void)
 {
@@ -75,6 +84,7 @@ void ROS2_Sensor_Task(void *argument)
 
     while (1) {
         ROS2_Sensor_Read(&sensor_data);
+        last_vbat_mv = sensor_data.vbat_mv;
 
         /* Send to ROS2 via UART2 */
         ROS2_SendSensorData(

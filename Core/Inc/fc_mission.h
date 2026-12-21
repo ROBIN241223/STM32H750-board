@@ -38,9 +38,12 @@
                                            avoidance flight level: kept by re-plans, which
                                            route to it, and left straight down/up */
 #define FC_MISSION_SLOW_SPEED        1.0f /* m/s, MPC routes through tight passages */
+#define FC_MISSION_BLEND_MAX_M       4.0f /* longest rounding of a detour corner (m along each leg) */
+#define FC_MISSION_CORNER_CLEAR_M    0.85f /* the rounding keeps this to mapped cell centres (= FC_MPC_HARD_CLEAR_M) */
 
 typedef struct {
-    /* NAV_WAYPOINT: p1=hold(s) p2=accept(m) p4=yaw(deg)
+    /* NAV_WAYPOINT: p1=hold(s) p2=accept(m) p4=yaw(deg);
+     *   with DETOUR p3 = route clearance near the point (m, 0 = unknown)
      * NAV_LOITER_TURNS: p1=#laps p2=heading_req p3=radius(m)
      * NAV_LOITER_TIME: p1=seconds p3=radius(m)
      * NAV_TAKEOFF: p4=yaw(deg); NAV_LAND: p3=abort-alt (unused)

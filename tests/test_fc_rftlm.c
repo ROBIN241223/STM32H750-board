@@ -101,6 +101,41 @@ int main(void)
     assert(nb.valid && nb.has_rx_addr && !nb.has_tx_addr && nb.freq_mhz == 2440 && nb.rate_kbps == 2000 &&
            nb.baud == 115200 && nb.rx_addr[4] == 5 && nb.tx_addr[0] == 9);
 
+    /* state: round trip at its resolution, out-of-range values clamp, NaN -> 0 */
+    rftlm_state_t ss = { { 12.3f, -45.6f, 7.0f }, { 10.0f, -40.0f, 0.0f }, { 0.1234f, -0.5f, 9.0f }, 0.6789f,
+                         { 1.23f, -4.56f, -3.0f }, { 0.5f, -0.25f, NAN } }, sb;
+    n = RFTLM_EncodeState(&ss, buf);
+    assert(n == RFTLM_STATE_LEN + RFTLM_OVERHEAD && n <= RFTLM_MAX_FRAME);
+    assert(feed(&d, buf, n, &frames) && RFTLM_ParseState(&d, &sb));
+    assert(fabsf(sb.rate_deg_s[1] + 45.6f) < 0.051f && fabsf(sb.rate_sp_deg_s[0] - 10.0f) < 0.051f);
+    assert(fabsf(sb.torque[0] - 0.1234f) < 1e-4f && fabsf(sb.torque[2] - 3.2767f) < 1e-4f);
+    assert(fabsf(sb.thrust - 0.6789f) < 1e-4f && fabsf(sb.pos_ned_m[2] + 3.0f) < 0.006f);
+    assert(fabsf(sb.vel_ned_mps[1] + 0.25f) < 0.006f && sb.vel_ned_mps[2] == 0.0f);
+
+    /* setpoint */
+    rftlm_setpoint_t ps = { { 5.25f, -12.5f, 179.99f }, { 10.0f, -2.5f, -3.0f }, { 1.5f, 0.0f, -0.3f }, 22, 1 }, pb;
+    n = RFTLM_EncodeSetpoint(&ps, buf);
+    assert(n == RFTLM_SETPOINT_LEN + RFTLM_OVERHEAD);
+    assert(feed(&d, buf, n, &frames) && RFTLM_ParseSetpoint(&d, &pb));
+    assert(fabsf(pb.att_sp_deg[1] + 12.5f) < 0.006f && fabsf(pb.att_sp_deg[2] - 179.99f) < 0.006f);
+    assert(fabsf(pb.pos_sp_ned_m[0] - 10.0f) < 0.006f && fabsf(pb.vel_sp_ned_mps[2] + 0.3f) < 0.006f);
+    assert(pb.mode == 22 && pb.guard == 1);
+
+    /* sensors: values round trip, NaN fields arrive as NaN (not as a fake 0) */
+    rftlm_sensors_t sn = { { 0.12f, -9.81f, 1.5f }, { 21.3f, -4.0f, 40.5f }, { 0.25f, -0.1f, 0.0f },
+                           15.234f, NAN, 9, 3, 0.9f, -1.25f, 0.42f }, sr;
+    n = RFTLM_EncodeSensors(&sn, buf);
+    assert(n == RFTLM_SENSORS_LEN + RFTLM_OVERHEAD && n <= RFTLM_MAX_FRAME);
+    assert(feed(&d, buf, n, &frames) && RFTLM_ParseSensors(&d, &sr));
+    assert(fabsf(sr.accel_mps2[1] + 9.81f) < 0.006f && fabsf(sr.mag_ut[2] - 40.5f) < 0.06f);
+    assert(fabsf(sr.gyro_bias_deg_s[0] - 0.25f) < 0.006f && fabsf(sr.battery_v - 15.234f) < 0.0006f);
+    assert(isnan(sr.current_a) && sr.gps_sats == 9 && sr.gps_fix == 3 && fabsf(sr.gps_hdop - 0.9f) < 0.06f);
+    assert(fabsf(sr.est_yaw_err_deg + 1.25f) < 0.006f && fabsf(sr.est_pos_err_m - 0.42f) < 0.006f);
+    sn.battery_v = sn.gps_hdop = sn.est_yaw_err_deg = sn.est_pos_err_m = NAN;
+    n = RFTLM_EncodeSensors(&sn, buf);
+    assert(feed(&d, buf, n, &frames) && RFTLM_ParseSensors(&d, &sr));
+    assert(isnan(sr.battery_v) && isnan(sr.gps_hdop) && isnan(sr.est_yaw_err_deg) && isnan(sr.est_pos_err_m));
+
     printf("test_fc_rftlm: ALL TESTS PASSED\n");
     return 0;
 }

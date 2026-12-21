@@ -6,6 +6,7 @@
 #include "debug_uart.h"
 #include "FreeRTOS.h"
 #include "task.h"
+#include "semphr.h"
 
 /* ===========================================================================
  * PRIVATE VARIABLES
@@ -19,6 +20,25 @@ static volatile uint32_t debug_rx_count = 0;
 
 extern UART_HandleTypeDef huart1;  /* USART1 handle from generated code */
 
+/* Serialises tasks writing to USART1 (and sharing debug_tx_buffer); ISRs and
+ * pre-scheduler code write unlocked, as before. */
+static StaticSemaphore_t debug_mutex_buf;
+static SemaphoreHandle_t debug_mutex;
+
+static BaseType_t debug_lock(void)
+{
+    if (debug_mutex == NULL || __get_IPSR() != 0 ||
+        xTaskGetSchedulerState() != taskSCHEDULER_RUNNING)
+        return pdFALSE;
+    return xSemaphoreTake(debug_mutex, portMAX_DELAY);
+}
+
+static void debug_unlock(BaseType_t locked)
+{
+    if (locked)
+        xSemaphoreGive(debug_mutex);
+}
+
 /* ===========================================================================
  * IMPLEMENTATION
  * =========================================================================== */
@@ -29,6 +49,8 @@ extern UART_HandleTypeDef huart1;  /* USART1 handle from generated code */
 HAL_StatusTypeDef Debug_UART_Init(void)
 {
     /* USART1 is already initialized by HAL_Init() in main.c */
+    debug_mutex = xSemaphoreCreateMutexStatic(&debug_mutex_buf);
+
     /* Start receiving data in interrupt mode */
     HAL_UART_Receive_IT(&huart1, debug_rx_buffer, 1);
     
@@ -44,6 +66,7 @@ HAL_StatusTypeDef Debug_UART_Init(void)
  */
 void Debug_Printf(const char *format, ...)
 {
+    BaseType_t locked = debug_lock();
     va_list args;
     va_start(args, format);
     
@@ -54,6 +77,7 @@ void Debug_Printf(const char *format, ...)
     {
         HAL_UART_Transmit(&huart1, debug_tx_buffer, len, HAL_MAX_DELAY);
     }
+    debug_unlock(locked);
 }
 
 /**
@@ -64,10 +88,10 @@ uint32_t Debug_Send(const uint8_t *data, uint32_t size)
     if (data == NULL || size == 0)
         return 0;
     
-    if (HAL_UART_Transmit(&huart1, (uint8_t *)data, size, HAL_MAX_DELAY) == HAL_OK)
-        return size;
-    
-    return 0;
+    BaseType_t locked = debug_lock();
+    HAL_StatusTypeDef st = HAL_UART_Transmit(&huart1, (uint8_t *)data, size, HAL_MAX_DELAY);
+    debug_unlock(locked);
+    return (st == HAL_OK) ? size : 0;
 }
 
 /**
@@ -174,7 +198,9 @@ int _write(int file, char *ptr, int len)
 {
     if (file == 1 || file == 2)  /* stdout or stderr */
     {
+        BaseType_t locked = debug_lock();
         HAL_UART_Transmit(&huart1, (uint8_t *)ptr, len, HAL_MAX_DELAY);
+        debug_unlock(locked);
         return len;
     }
     return -1;
