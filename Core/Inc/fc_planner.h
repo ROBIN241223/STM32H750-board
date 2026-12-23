@@ -65,6 +65,10 @@ void FC_Planner_AddScan(const float *ranges, uint32_t count, float angle0_rad,
                         float step_rad, float max_range_m,
                         float pos_n, float pos_e, float yaw_rad);
 
+/* Mark cells (centres north, east) as occupied: the map remembered from an earlier
+ * flight. Scans correct it like any other cell; points off the map are ignored. */
+void FC_Planner_Seed(const float *ne, uint32_t count);
+
 /* true if (n,e) lies within the inflated obstacle area */
 bool FC_Planner_Blocked(float n, float e);
 

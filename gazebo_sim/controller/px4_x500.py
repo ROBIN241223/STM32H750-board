@@ -479,7 +479,7 @@ class MissionItem(ctypes.Structure):
         ('cmd', ctypes.c_uint32),
         ('p1', ctypes.c_float), ('p2', ctypes.c_float), ('p3', ctypes.c_float), ('p4', ctypes.c_float),
         ('x', ctypes.c_float), ('y', ctypes.c_float), ('z', ctypes.c_float),
-        ('flags', ctypes.c_uint32),
+        ('flags', ctypes.c_uint32), ('cut', ctypes.c_float),
     ]
 
 
@@ -575,6 +575,8 @@ _lib.FC_Planner_Init.restype = None
 _lib.FC_Planner_AddScan.argtypes = [ctypes.POINTER(ctypes.c_float), ctypes.c_uint32] + [ctypes.c_float] * 6
 _lib.FC_Planner_AddScan.restype = None
 _lib.FC_Planner_OccupiedCount.restype = ctypes.c_uint32
+_lib.FC_Planner_Seed.argtypes = [ctypes.POINTER(ctypes.c_float), ctypes.c_uint32]
+_lib.FC_Planner_Seed.restype = None
 _lib.FC_Planner_GetOccupied.argtypes = [ctypes.POINTER(ctypes.c_float), ctypes.c_uint32]
 _lib.FC_Planner_GetOccupied.restype = ctypes.c_uint32
 VIZ_MAX_CELLS = 3000
@@ -636,11 +638,14 @@ SLAM_FEED = os.environ.get('GZ_SLAM_FEED', '1') == '1'   # 0: SLAM runs alongsid
 SLAM_REC = open(os.environ['GZ_SLAM_REC'], 'w') if os.environ.get('GZ_SLAM_REC') else None
 LIDAR_BEAMS = 72
 LIDAR_RANGE = float(os.environ.get('GZ_LIDAR_RANGE', '15.0'))
+# maps kept between flights of the same mission; GZ_MAP_DIR='' turns it off
+MAP_DIR = os.environ.get('GZ_MAP_DIR', os.path.join(LOG_DIR, 'maps'))
 AVOID_INFLATE = float(os.environ.get('GZ_AVOID_INFLATE', '1.5'))
 QGC_ROUTE_MIN_S = 1.0
 if AVOID:
     from lidar_sim import GzLidar, GzRange, LidarSim
     from viz_markers import MarkerViz
+    from map_memory import MAX_ERR_M, MIN_CLEAR_M, MapMemory
 VIZ = None          # avoidance drawn in the Gazebo GUI (GZ_VIZ=0 to turn off)
 DECISION_NAME = {1: 'bay tiep', 2: 'ha canh tai cho', 3: 've diem dau chang', 4: 've Home'}
 
@@ -651,6 +656,24 @@ def load_navigator(mission, items):
     return sum(1 for it in items
                if _lib.FC_Mission_Append(ctypes.byref(mission), ctypes.c_uint32(it[0]),
                                          *(ctypes.c_float(v) for v in it[1:8])))
+
+
+def planner_occupied(buf):
+    k = int(_lib.FC_Planner_GetOccupied(buf, VIZ_MAX_CELLS))
+    return [(buf[2 * i], buf[2 * i + 1]) for i in range(k)]
+
+
+def planner_seed(cells):
+    flat = [v for c in cells for v in c]
+    _lib.FC_Planner_Seed((ctypes.c_float * max(len(flat), 1))(*flat), len(flat) // 2)
+
+
+def recall_map(memory, avoid, items):
+    """Mission flown before: its map is used, and whole legs are checked, not 15 m."""
+    known = memory.load(items) if memory is not None else 0
+    avoid.horizon_m = 0.0 if known else LIDAR_RANGE
+    if known:
+        print(f'-> da bay mission nay: nap {known} o vat can da biet', flush=True)
 
 
 def c_mission_items(mission):
@@ -1183,6 +1206,10 @@ def main():
     occ_buf = (ctypes.c_float * (2 * VIZ_MAX_CELLS))()
     if AVOID and VIZ is None and os.environ.get('GZ_VIZ', '1') == '1':
         VIZ = MarkerViz()
+    memory = MapMemory(MAP_DIR) if AVOID else None
+    memory_next = 0.0
+    acc_xy_max = ACC_XY
+    learn = None             # [lowest lidar range, largest setpoint error, climb time] while learning
     map_alt = None           # the 2-D obstacle map is valid for one flight level
     last_revision = 0
     _explores_seen = 0
@@ -1194,6 +1221,8 @@ def main():
 
     mission_items = [] if QGC_LINK is not None else load_mission()
     sent = load_navigator(mission, mission_items)
+    if mission_items:
+        recall_map(memory, avoid, mission_items)
     if QGC_LINK is not None:
         print('-> dang cho QGC upload mission qua MAVLink UDP', flush=True)
     else:
@@ -1414,6 +1443,7 @@ def main():
                 if uploaded_items is not None:
                     mission_items = qgc_plan = uploaded_items
                     sent = load_navigator(mission, mission_items)
+                    recall_map(memory, avoid, mission_items)
                     print(f'-> QGC mission loaded in C navigator: {sent}/{len(mission_items)} items', flush=True)
                     speed = QGC_LINK.take_speed()
                     msn_cfg.cruise_speed = min(max(speed, 0.5), 8.0) if speed else CRUISE
@@ -1503,6 +1533,14 @@ def main():
                     _lib.FC_Mission_Start(ctypes.byref(mission), ctypes.byref(state))
                     mission_started = True
                     t_start = now
+                    if memory is not None and MAP_DIR:
+                        tuned = memory.tuner.start()
+                        memory.save()               # a trial that never lands counts as unsafe
+                        acc_xy_max, msn_cfg.climb_rate = tuned['acc_xy'], tuned['climb_rate']
+                        pos_cfg.lim_vel_up = msn_cfg.climb_rate     # its own limit was the one that counted
+                        learn = [float('inf'), 0.0, None]
+                        log_event(now, 'learn_try', 'flight=%d acc_xy=%.2f climb=%.2f' % (
+                            memory.tuner.flights + 1, acc_xy_max, msn_cfg.climb_rate))
                     QGC_LINK.set_progress(0)
                     last_revision = int(mission.revision)
                     log_event(now, 'qgc_start', 'AUTO.MISSION + armed')
@@ -1539,8 +1577,15 @@ def main():
                                             ctypes.c_float(LIDAR_RANGE),
                                             ctypes.c_float(state.pos_ned[0]), ctypes.c_float(state.pos_ned[1]),
                                             ctypes.c_float(state.yaw_rad))
+                    if learn is not None and z > 1.5:
+                        learn[0] = min([learn[0]] + [r for r in ranges if r > 0.0])
                     if QGC_LINK is not None:
                         QGC_LINK.send_obstacles(ranges, LIDAR_RANGE)
+                if (now >= memory_next and map_alt is not None and abs(state.vel_ned[2]) < 0.2
+                        and avoid.map_pending == 0 and _lib.FC_Mission_Active(ctypes.byref(mission))):
+                    memory_next = now + 1.0
+                    memory.step(-state.pos_ned[2], float(avoid.map_alt), state.pos_ned[0], state.pos_ned[1],
+                                lambda: planner_occupied(occ_buf), planner_seed)
                 av = int(_lib.FC_Avoid_Update(ctypes.byref(avoid), ctypes.byref(mission),
                                               ctypes.byref(state), ctypes.c_float(dt)))
                 if QGC_LINK is not None:
@@ -1599,6 +1644,8 @@ def main():
                 prev_idx = idx
                 if QGC_LINK is not None and not guided:   # progress of the QGC plan only
                     QGC_LINK.set_progress(idx)
+                if learn is not None and learn[2] is None and idx > 0:
+                    learn[2] = now - t_start
                 log_event(now, 'leg', 'idx=%d N=%.2f E=%.2f alt=%.2f' % (idx, st['x'], -st['y'], z))
                 if idx < len(mission_items):
                     cur_name = _MAV_NAME.get(mission_items[idx][0], str(mission_items[idx][0]))
@@ -1619,6 +1666,18 @@ def main():
                 touch_t = now
                 print('cham dat -> giam ga dan, dung dong co sau %.0fs' % LAND_HOLD_S, flush=True)
                 log_event(now, 'touchdown', 'z=%.3f vz=%.2f' % (z, vz))
+                if memory is not None:
+                    if learn is not None:
+                        safe = learn[0] >= MIN_CLEAR_M and learn[1] <= MAX_ERR_M
+                        climb_s = learn[2] or 0.0
+                        memory.tuner.result({'climb_rate': climb_s, 'acc_xy': now - t_start - climb_s}, safe)
+                        msg = '%.1f s (leo %.1f s), gan nhat %.2f m, lech %.2f m%s | tot nhat: %s' % (
+                            now - t_start, climb_s, learn[0], learn[1], '' if safe else ' KHONG AN TOAN',
+                            ' '.join('%s=%.2f' % (k, q['best']) for k, q in memory.tuner.p.items()))
+                        print('-> hoc: ' + msg, flush=True)
+                        log_event(now, 'learn_result', msg)
+                        learn = None
+                    memory.save()
             if touch_t is not None and now - touch_t >= LAND_HOLD_S:
                 print('da dung yen tren mat dat %.0fs -> dung dong co' % LAND_HOLD_S, flush=True)
                 stop_reason = 'landed_navigator_parked'
@@ -1848,6 +1907,9 @@ def main():
                 # and never down onto a roof (the ground itself is allowed: landing)
                 _lib.FC_Avoid_ConstrainDown(ctypes.byref(avoid), ctypes.byref(state), ctypes.byref(sp),
                                             ctypes.c_float(RANGE_DOWN.read()), ctypes.c_float(dt))
+            if learn is not None and z > 1.5 and mission_started:
+                learn[1] = max(learn[1], math.hypot(sp.position_ned[0] - state.pos_ned[0],
+                                                    sp.position_ned[1] - state.pos_ned[1]))
             # never much faster than the mission speed, whatever the position
             # error (a far setpoint after a disturbance made 7-10 m/s rushes)
             pos_cfg.lim_vel_h = msn_cfg.cruise_speed + 1.0
@@ -1873,7 +1935,7 @@ def main():
                 # horizontal acceleration the thrust margin allows at constant altitude,
                 # g*sqrt((T_max/T_h)^2 - 1), half of it kept for altitude and attitude
                 th = pos_cfg.hover_thrust
-                msn_cfg.acc_xy = min(ACC_XY, 0.5 * 9.80665 * math.sqrt(max(1.0 / (th * th) - 1.0, 0.0)))
+                msn_cfg.acc_xy = min(acc_xy_max, 0.5 * 9.80665 * math.sqrt(max(1.0 / (th * th) - 1.0, 0.0)))
                 if hover.valid and not mass_reported:
                     mass_reported = True
                     m_kg = MG / 9.80665 * th / HOVER0

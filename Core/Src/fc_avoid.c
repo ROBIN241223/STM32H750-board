@@ -194,12 +194,25 @@ static uint32_t insert_detours(fc_mission_t *m, uint32_t index, const float *pts
     }
     for (int k = 0; k < n; k++) {
         fc_mission_item_t it = { FC_MISSION_NAV_WAYPOINT, 0.0f, 0.0f, corner_clear(pts, n_pts, k), NAN,
-                                 pts[2 * k], pts[2 * k + 1], alt, FC_MISSION_ITEM_DETOUR };
+                                 pts[2 * k], pts[2 * k + 1], alt, FC_MISSION_ITEM_DETOUR, 0.0f };
         if (FC_Mission_Insert(m, index + inserted, &it)) {
             inserted++;
         }
     }
     return inserted;
+}
+
+/* the planned points are the detours already in the mission at `index` */
+static bool same_route(const fc_mission_t *m, uint32_t index, const float *pts, int n_pts)
+{
+    uint32_t k = index;
+    for (int j = 0; j < (n_pts - 1); j++, k++) {
+        if ((k >= m->count) || !is_detour(&m->items[k]) ||
+            (hypotf(m->items[k].x - pts[2 * j], m->items[k].y - pts[2 * j + 1]) > 0.3f)) {
+            return false;
+        }
+    }
+    return (k < m->count) && !is_detour(&m->items[k]);
 }
 
 /* the straight segment keeps `clear` (continuous distance field, not the
@@ -217,6 +230,30 @@ static bool segment_clear(float n0, float e0, float n1, float e1, float clear)
         }
     }
     return true;
+}
+
+/* flying a planned route, and all that is left of it up to the mission point is
+ * still far enough from everything: small deviations are no reason for a new one */
+static bool route_holds(const fc_mission_t *m, float pn, float pe)
+{
+    if ((!is_detour(&m->items[m->index]) && ((m->index == 0U) || !is_detour(&m->items[m->index - 1U]))) ||
+        (FC_Planner_Distance(pn, pe, NULL, NULL) < FC_AVOID_KEEP_CLEAR_M)) {
+        return false;           /* segment_clear forgives a start this close: it could cross that wall */
+    }
+    for (uint32_t k = m->index; k < m->count; k++) {
+        float n;
+        float e;
+        float alt;
+        if (!leg_goal(m, k, &n, &e, &alt) || !segment_clear(pn, pe, n, e, FC_AVOID_KEEP_CLEAR_M)) {
+            return false;
+        }
+        if (!is_detour(&m->items[k])) {
+            return true;
+        }
+        pn = n;
+        pe = e;
+    }
+    return false;
 }
 
 /* final approach after a fallback planner (MPC or RRT*): next to the goal and
@@ -286,7 +323,7 @@ static bool try_level(fc_avoid_t *avoid, fc_mission_t *m, const fc_estimator_sta
     const uint32_t at = m->index;               /* the goal item (or its LEVEL point) */
     const fc_mission_item_t probe = { FC_MISSION_NAV_WAYPOINT, FC_AVOID_LEVEL_HOLD_S, 0.0f, 0.0f, NAN,
                                       state->pos_ned[0], state->pos_ned[1], lvl,
-                                      FC_MISSION_ITEM_DETOUR };
+                                      FC_MISSION_ITEM_DETOUR, 0.0f };
     if (!FC_Mission_Insert(m, at, &probe)) {
         return false;
     }
@@ -295,7 +332,7 @@ static bool try_level(fc_avoid_t *avoid, fc_mission_t *m, const fc_estimator_sta
         next->z = lvl;
     } else {
         const fc_mission_item_t above = { FC_MISSION_NAV_WAYPOINT, 0.5f, 0.0f, 0.0f, NAN, gn, ge, lvl,
-                                          FC_MISSION_ITEM_DETOUR | FC_MISSION_ITEM_LEVEL };
+                                          FC_MISSION_ITEM_DETOUR | FC_MISSION_ITEM_LEVEL, 0.0f };
         if (!FC_Mission_Insert(m, at + 1U, &above)) {
             FC_Mission_Remove(m, at);
             return false;
@@ -355,6 +392,95 @@ static bool mpc_route(fc_avoid_t *avoid, fc_mission_t *m, const fc_estimator_sta
 }
 
 static float route_clear_ahead(const fc_mission_t *m, float pn, float pe, float look);
+
+/* the turn at b on the way a -> b -> c is at most FC_AVOID_FLYBY_TURN */
+static bool gentle_turn(float an, float ae, float bn, float be, float cn, float ce)
+{
+    const float dot = (bn - an) * (cn - bn) + (be - ae) * (ce - be);
+    return dot > cosf(FC_AVOID_FLYBY_TURN) * hypotf(bn - an, be - ae) * hypotf(cn - bn, ce - be);
+}
+
+/* Mission waypoint g ahead: may it be flown past instead of stopped on? Only when
+ * the way on is known to be clear; a blocked one is planned (and pulled tight) now
+ * instead of standing on the waypoint. Returns true when the mission changed. */
+static bool prepare_flyby(fc_avoid_t *avoid, fc_mission_t *m, uint32_t g, float pn, float pe, float alt_now)
+{
+    fc_mission_item_t *it = &m->items[g];
+    float n;
+    float e;
+    float alt;
+    if ((it->cmd != FC_MISSION_NAV_WAYPOINT) || (m->blending != 0U)) {
+        return false;
+    }
+    it->cut = 0.0f;
+    if ((it->p1 > 0.0f) || (it->flags != 0U) || (avoid->narrow != 0U) || (avoid->map_pending != 0U) ||
+        (fabsf(alt_now - it->z) > 0.25f) || (hypotf(it->x - pn, it->y - pe) > FC_AVOID_FLYBY_LOOK_M)) {
+        return false;
+    }
+    /* the next mission point, and the detours made on the way to it before */
+    uint32_t g2 = g + 1U;
+    while ((g2 < m->count) && is_detour(&m->items[g2])) {
+        g2++;
+    }
+    if ((g2 >= m->count) || (m->items[g2].cmd == FC_MISSION_NAV_LAND) || !leg_goal(m, g2, &n, &e, &alt) ||
+        ((m->items[g2].cmd == FC_MISSION_NAV_WAYPOINT) && (fabsf(alt - it->z) > 0.1f))) {
+        return false;
+    }
+    /* a sharp turn is as good as a stop anyway: leave it to the full search from the
+     * waypoint, with all the lidar sees there */
+    const float bn = (g > m->index) ? m->items[g - 1U].x : pn;
+    const float be = (g > m->index) ? m->items[g - 1U].y : pe;
+    if (!gentle_turn(bn, be, it->x, it->y, n, e)) {
+        return false;
+    }
+    bool clear = true;
+    float an = it->x;
+    float ae = it->y;
+    for (uint32_t k = g + 1U; clear && (k <= g2); k++) {
+        float kn;
+        float ke;
+        float kalt;
+        (void)leg_goal(m, k, &kn, &ke, &kalt);
+        clear = FC_Planner_PathClear(an, ae, kn, ke, avoid->horizon_m);
+        an = kn;
+        ae = ke;
+    }
+    bool changed = false;
+    if (!clear) {
+        float pts[2 * FC_PLANNER_MAX_PTS];
+        const float z = it->z;
+        /* no heading: the vehicle may turn on the waypoint. Nominal margin only,
+         * anything tighter is left to the full search from the waypoint itself */
+        const int np = FC_Planner_Plan(it->x, it->y, NAN, n, e, pts, FC_PLANNER_MAX_PTS);
+        if ((np < 1) || (route_len(it->x, it->y, pts, np) > FC_AVOID_NARROW_GAIN * hypotf(n - it->x, e - it->y))) {
+            /* none, or a long way round where a narrow passage may do: decide on the
+             * waypoint, with all the lidar sees from there (as before) */
+            avoid->timer_s = -FC_AVOID_REPLAN_HOLDOFF_S;
+            changed = (g2 > (g + 1U));
+            remove_detours_at(m, g + 1U);
+            m->revision += changed ? 1U : 0U;
+            return changed;
+        }
+        if (!same_route(m, g + 1U, pts, np)) {
+            remove_detours_at(m, g + 1U);
+            const uint32_t before = m->index;
+            (void)insert_detours(m, g + 1U, pts, np, z, 1);
+            g -= before - m->index;
+            m->revision++;
+            avoid->replans++;
+            changed = true;
+        }
+    }
+    /* the curve runs inside the corner: it needs its own room there */
+    float gn;
+    float ge;
+    float galt;
+    (void)leg_goal(m, g + 1U, &gn, &ge, &galt);
+    const float corner[6] = { bn, be, m->items[g].x, m->items[g].y, gn, ge };
+    const bool open = corner_clear(corner, 3, 1) > (FC_MISSION_CORNER_CLEAR_M + FC_MISSION_FLYBY_M);
+    m->items[g].cut = (open && gentle_turn(bn, be, corner[2], corner[3], gn, ge)) ? FC_MISSION_FLYBY_M : 0.0f;
+    return changed;
+}
 
 uint32_t FC_Avoid_Update(fc_avoid_t *avoid, fc_mission_t *m,
                          const fc_estimator_state_t *state, float dt)
@@ -514,12 +640,17 @@ uint32_t FC_Avoid_Update(fc_avoid_t *avoid, fc_mission_t *m,
             return FC_AVOID_OK;
         }
     } else if ((hypotf(cn - pn, ce - pe) < FC_AVOID_SHORT_LEG_M) ||
-               FC_Planner_PathClear(pn, pe, cn, ce, avoid->horizon_m)) {
+               FC_Planner_PathClear(pn, pe, cn, ce, avoid->horizon_m) ||
+               (!forced && route_holds(m, pn, pe))) {
         /* a leg (almost) straight up or down - a new flight level, the
          * descent onto a goal - has nothing ahead to check; next to a wall
          * its start is inside the margin and the path check would call it
          * blocked */
-        return FC_AVOID_OK;
+        if (have_goal && prepare_flyby(avoid, m, g, pn, pe, alt_now)) {
+            avoid->timer_s = -FC_AVOID_REPLAN_HOLDOFF_S;
+            avoid->status = FC_AVOID_REPLANNED;
+        }
+        return avoid->status;
     }
 
     /* the leg ahead is blocked: re-plan to the next real mission point */
@@ -599,6 +730,12 @@ uint32_t FC_Avoid_Update(fc_avoid_t *avoid, fc_mission_t *m,
         avoid->status = FC_AVOID_BLOCKED;
         return avoid->status;
     }
+    if (!forced && (avoid->mpc == 0U) && (avoid->rrt == 0U) && same_route(m, m->index, pts, n)) {
+        /* already flying it (a goal inside the margin always looks blocked):
+         * restarting the leg would only brake the vehicle */
+        avoid->timer_s = -FC_AVOID_REPLAN_HOLDOFF_S;
+        return FC_AVOID_OK;
+    }
     remove_detours_at(m, m->index);
     (void)insert_detours(m, m->index, pts, n, galt, 1);
     m->revision++;
@@ -635,7 +772,7 @@ bool FC_Avoid_Decision(fc_avoid_t *avoid, fc_mission_t *m,
     case FC_AVOID_CHOICE_LAND: {
         FC_Mission_Truncate(m, m->index);
         fc_mission_item_t land = { FC_MISSION_NAV_LAND, 0.0f, 0.0f, 0.0f, NAN,
-                                   pn, pe, 0.0f, 0U };
+                                   pn, pe, 0.0f, 0U, 0.0f };
         if (!FC_Mission_Insert(m, m->count, &land)) {
             return false;
         }
@@ -650,7 +787,7 @@ bool FC_Avoid_Decision(fc_avoid_t *avoid, fc_mission_t *m,
         const uint32_t ins = (n > 0) ? insert_detours(m, m->index, pts, n, m->ref_alt, 1) : 0U;
         fc_mission_item_t back = { FC_MISSION_NAV_WAYPOINT, 0.0f, 0.0f, 0.0f, NAN,
                                    bn, be, m->ref_alt,
-                                   FC_MISSION_ITEM_DETOUR | FC_MISSION_ITEM_PAUSE_AFTER };
+                                   FC_MISSION_ITEM_DETOUR | FC_MISSION_ITEM_PAUSE_AFTER, 0.0f };
         if (!FC_Mission_Insert(m, m->index + ins, &back)) {
             return false;
         }
@@ -664,9 +801,9 @@ bool FC_Avoid_Decision(fc_avoid_t *avoid, fc_mission_t *m,
             (void)insert_detours(m, m->count, pts, n, m->ref_alt, 1);
         }
         fc_mission_item_t rtl = { FC_MISSION_NAV_RETURN_TO_LAUNCH, 0.0f, 0.0f, 0.0f, NAN,
-                                  0.0f, 0.0f, 0.0f, 0U };
+                                  0.0f, 0.0f, 0.0f, 0U, 0.0f };
         fc_mission_item_t land = { FC_MISSION_NAV_LAND, 0.0f, 0.0f, 0.0f, NAN,
-                                   0.0f, 0.0f, 0.0f, 0U };
+                                   0.0f, 0.0f, 0.0f, 0U, 0.0f };
         if (!FC_Mission_Insert(m, m->count, &rtl) || !FC_Mission_Insert(m, m->count, &land)) {
             return false;
         }

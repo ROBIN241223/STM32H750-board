@@ -41,6 +41,8 @@
 #define FC_MISSION_BLEND_MAX_M       4.0f /* longest rounding of a detour corner (m along each leg) */
 #define FC_MISSION_CORNER_CLEAR_M    0.85f /* the rounding keeps this to mapped cell centres (= FC_MPC_HARD_CLEAR_M) */
 
+#define FC_MISSION_FLYBY_M           0.6f /* waypoints are passed this close (acceptance radius 0.8 m - tracking) */
+
 typedef struct {
     /* NAV_WAYPOINT: p1=hold(s) p2=accept(m) p4=yaw(deg);
      *   with DETOUR p3 = route clearance near the point (m, 0 = unknown)
@@ -57,6 +59,8 @@ typedef struct {
     float y;   /* NED east offset from home (m)  == pos_ned[1] */
     float z;   /* altitude, positive UP (m) */
     uint32_t flags; /* FC_MISSION_ITEM_* */
+    float cut;      /* set by the avoidance: round this waypoint, passing it at this
+                     * distance (m), the way on is known. 0 = stop on it */
 } fc_mission_item_t;
 
 typedef struct {
@@ -119,6 +123,9 @@ void FC_Mission_Init(fc_mission_t *mission);
 bool FC_Mission_Append(fc_mission_t *mission, uint32_t cmd, float p1, float p2,
                        float p3, float p4, float x, float y, float z);
 void FC_Mission_Reset(fc_mission_t *mission);
+/* Without an obstacle map: round the plain waypoints (no hold time, level flight on
+ * to another waypoint or home) instead of stopping on them. With one, fc_avoid decides. */
+void FC_Mission_RoundWaypoints(fc_mission_t *mission);
 bool FC_Mission_Start(fc_mission_t *mission, const fc_estimator_state_t *state);
 bool FC_Mission_Active(const fc_mission_t *mission);
 uint32_t FC_Mission_Index(const fc_mission_t *mission);

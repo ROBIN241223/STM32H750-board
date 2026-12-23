@@ -465,6 +465,7 @@ bool FC_Mission_Commit(void)
             return false;
         }
     }
+    FC_Mission_RoundWaypoints(&mission);
     taskEXIT_CRITICAL();
     return true;
 }

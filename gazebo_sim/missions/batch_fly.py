@@ -73,6 +73,7 @@ def fly(job):
     env = dict(os.environ, GZ_IP='127.0.0.1', GZ_PARTITION='batch%d' % slot,
                GZ_SIM_RESOURCE_PATH=os.path.join(SIM, 'models'),
                GZ_SIM_SYSTEM_PLUGIN_PATH=os.path.join(SIM, 'imu_plugin'))
+    env.setdefault('GZ_MAP_DIR', '')    # flights stay independent unless asked to share maps
     port = 14600 + slot
     gz = ctl = None
     gui = args.gui and slot == args.slot_offset

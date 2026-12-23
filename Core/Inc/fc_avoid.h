@@ -92,6 +92,9 @@ typedef struct {
 #define FC_AVOID_NARROW_INFLATE_M 0.5f   /* margin tried when the nominal one finds no route: one 0.5 m cell, so a 2.5 m door stays open
                                             * even when the lidar marks its edge cells inside it (1.0 m needed 3.5 m) */
 #define FC_AVOID_NARROW_GAIN      1.4f   /* ...or when its route is this much longer (+3 m) */
+#define FC_AVOID_KEEP_CLEAR_M     1.1f   /* a planned route is kept while it clears obstacles by this (planned with 1.5 m) */
+#define FC_AVOID_FLYBY_TURN       1.75f  /* rad (100 deg): sharper turns stop on the waypoint */
+#define FC_AVOID_FLYBY_LOOK_M     12.0f  /* the way on is checked and planned from here on (lidar: 15 m) */
 #define FC_AVOID_REPLAN_HOLDOFF_S 0.4f   /* minimum time between two re-plans */
 #define FC_AVOID_MPC_PERIOD_S     1.0f   /* the MPC route is re-solved this often */
 #define FC_AVOID_MPC_FINAL_M      2.0f   /* closer than this: straight in, no more re-solves */

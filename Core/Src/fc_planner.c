@@ -263,6 +263,17 @@ void FC_Planner_AddScan(const float *ranges, uint32_t count, float angle0_rad,
     }
 }
 
+void FC_Planner_Seed(const float *ne, uint32_t count)
+{
+    for (uint32_t k = 0U; (ne != NULL) && (k < count); k++) {
+        int i;
+        int j;
+        if (cell_of(ne[2U * k], ne[2U * k + 1U], &i, &j)) {
+            set_evidence(i, j, (int)OCC_MAX);
+        }
+    }
+}
+
 static bool cell_blocked(int i, int j)
 {
     if ((i < 0) || (i >= N) || (j < 0) || (j >= N)) {

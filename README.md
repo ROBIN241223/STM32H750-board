@@ -167,6 +167,10 @@ Mã lệnh theo MAVLink: 16 WAYPOINT, 18 LOITER_TURNS, 19 LOITER_TIME, 20 RTL, 2
 Mô phỏng bật sẵn các thuật toán bù tải và MPC vận tốc, trừ INDI; trên board chúng mặc định tắt. Đặt `GZ_CTRL=none` để
 bay giống cấu hình mặc định của board, hoặc chọn từng cái, ví dụ `GZ_CTRL=dob,drag`. Thêm `GZ_BATT=1` để mô phỏng pin sụt áp.
 
+Bay lại đúng một nhiệm vụ thì drone dùng những gì đã học (chỉ trong mô phỏng, `controller/map_memory.py`): bản đồ vật cản của
+chuyến trước, và mức tăng tốc / tốc độ leo được thử dần, mỗi mức 2 chuyến, nhanh hơn mà vẫn an toàn thì giữ. Dữ liệu nằm ở
+`gazebo_sim/logs/maps/`: xoá thư mục này để học lại từ đầu, đặt `GZ_MAP_DIR=` (rỗng) để tắt. `batch_fly.py` mặc định tắt.
+
 **Bay bằng QGroundControl, có vật cản**
 
 ```bash

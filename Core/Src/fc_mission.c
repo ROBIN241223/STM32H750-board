@@ -68,8 +68,20 @@ bool FC_Mission_Append(fc_mission_t *mission, uint32_t cmd, float p1, float p2,
     item->y = y;
     item->z = z;
     item->flags = 0U;
+    item->cut = 0.0f;
     mission->count++;
     return true;
+}
+
+void FC_Mission_RoundWaypoints(fc_mission_t *mission)
+{
+    for (uint32_t i = 0U; (i + 1U) < mission->count; i++) {
+        fc_mission_item_t *it = &mission->items[i];
+        const fc_mission_item_t *nx = &mission->items[i + 1U];
+        const bool level = (nx->cmd == FC_MISSION_NAV_RETURN_TO_LAUNCH) ||
+            ((nx->cmd == FC_MISSION_NAV_WAYPOINT) && (fabsf(nx->z - it->z) < 0.1f));
+        it->cut = ((it->cmd == FC_MISSION_NAV_WAYPOINT) && !(it->p1 > 0.0f) && level) ? FC_MISSION_FLYBY_M : 0.0f;
+    }
 }
 
 bool FC_Mission_Insert(fc_mission_t *mission, uint32_t index, const fc_mission_item_t *item)
@@ -217,7 +229,8 @@ static void advance(fc_mission_t *mission)
  *   B(t) = (1-t)^2 P0 + 2(1-t)t C + t^2 P2,  P0 / P2 = C -/+ b along the legs,
  * at v = min(cruise, sqrt(a R), what the next corners and stops can be braked
  * for), R the tightest radius of the curve, and carries it into the next leg.
- * Sharp turns (> 150 deg) and every other item still stop on the point. */
+ * Mission waypoints are rounded too once the avoidance has found the way on clear
+ * (item cut); sharp turns (> 150 deg) and every other item stop on the point. */
 #define FC_MISSION_BLEND_M        1.5f
 #define FC_MISSION_BLEND_MAX_TURN 2.6f   /* rad, ~150 deg */
 #define FC_MISSION_STOP_LAG_S     0.45f  /* s, the vehicle's velocity response: it is still moving this long after the reference stops */
@@ -275,7 +288,8 @@ static bool corner_geom(const fc_mission_config_t *config, const fc_mission_t *m
                         uint32_t index, float sx, float sy, uint32_t ahead, corner_t *cg)
 {
     const fc_mission_item_t *it = &mission->items[index];
-    if ((it->cmd != FC_MISSION_NAV_WAYPOINT) || ((it->flags & FC_MISSION_ITEM_DETOUR) == 0U) ||
+    if ((it->cmd != FC_MISSION_NAV_WAYPOINT) ||
+        (((it->flags & FC_MISSION_ITEM_DETOUR) == 0U) && !(it->cut > 0.0f)) ||
         ((it->flags & FC_MISSION_ITEM_PAUSE_AFTER) != 0U) || (it->p1 > 0.0f) ||
         ((index + 1U) >= mission->count)) {
         return false;
@@ -308,7 +322,9 @@ static bool corner_geom(const fc_mission_config_t *config, const fc_mission_t *m
         return false;
     }
     float b = FC_MISSION_BLEND_M;
-    if (it->p3 > 0.0f) {
+    if (it->cut > 0.0f) {
+        b = fminf(FC_MISSION_BLEND_MAX_M, 2.0f * it->cut / fmaxf(sinf(0.5f * turn), 1e-3f));
+    } else if (it->p3 > 0.0f) {
         /* the curve strays at most b*sin(turn/2)/2 off the legs: spend the
          * route's clearance above the hard limit on a wider, faster turn */
         const float s = sinf(0.5f * turn);

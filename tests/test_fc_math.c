@@ -2040,6 +2040,147 @@ static void test_avoid_stuck_forces_replan(void)
     printf("test_avoid_stuck_forces_replan: re-plan after %.1f s, GCS asked after %.1f s OK\n", t_replan, t);
 }
 
+/* an L of two mission legs, the second one blocked by a wall across N = 20 or not:
+ * how fast the vehicle passes the waypoint at (20, 0) and how close */
+static void fly_past_waypoint(bool wall, float hold_s, float *v_min, float *miss, float *wall_d, uint32_t *early)
+{
+    fc_mission_config_t cfg;
+    fc_mission_t m;
+    fc_estimator_state_t st;
+    fc_position_setpoint_t sp;
+    fc_avoid_t av;
+    float r[180];
+    const float dt = 0.01f;
+    FC_Mission_ConfigDefault(&cfg);
+    memset(&st, 0, sizeof(st));
+    st.pos_valid = 1U;
+    st.pos_ned[2] = -6.0f;
+    FC_Planner_Init(0.0f, 0.0f, 1.5f);
+    FC_Avoid_Init(&av, 15.0f);
+    FC_Mission_Init(&m);
+    assert(FC_Mission_Append(&m, FC_MISSION_NAV_WAYPOINT, hold_s, 0, 0, NAN, 20.0f, 0.0f, 6.0f));
+    assert(FC_Mission_Append(&m, FC_MISSION_NAV_WAYPOINT, 0, 0, 0, NAN, 20.0f, 20.0f, 6.0f));
+    assert(FC_Mission_Start(&m, &st));
+    *v_min = *miss = *wall_d = 99.0f;
+    *early = 0U;
+    for (float t = 0.0f; FC_Mission_Active(&m) && (t < 90.0f); t += dt) {
+        for (int k = 0; k < 180; k++) {     /* wall E = 9, N 17..23 */
+            const float a = (float)k * 6.2831853f / 180.0f;
+            const float d = (9.0f - st.pos_ned[1]) / fmaxf(sinf(a), 1e-3f);
+            const float n = st.pos_ned[0] + d * cosf(a);
+            r[k] = (wall && (sinf(a) > 1e-3f) && (d > 0.0f) && (d < 15.0f) && (n > 17.0f) && (n < 23.0f)) ? d : INFINITY;
+        }
+        FC_Planner_AddScan(r, 180, 0.0f, 6.2831853f / 180.0f, 15.0f, st.pos_ned[0], st.pos_ned[1], 0.0f);
+        const uint32_t was = m.index;
+        const bool before = !(m.items[was].flags & FC_MISSION_ITEM_DETOUR) && (m.items[was].x == 20.0f) && (m.items[was].y == 0.0f);
+        const uint32_t s = FC_Avoid_Update(&av, &m, &st, dt);
+        assert(s != FC_AVOID_BLOCKED);
+        if (before && (s == FC_AVOID_REPLANNED)) { (*early)++; }
+        assert(FC_Mission_Update(&cfg, &m, &st, dt, &sp));
+        for (int i = 0; i < 3; i++) { st.pos_ned[i] = sp.position_ned[i]; st.vel_ned[i] = sp.velocity_ned[i]; }
+        const float d = hypotf(st.pos_ned[0] - 20.0f, st.pos_ned[1]);
+        *miss = fminf(*miss, d);
+        if (d < 2.0f) { *v_min = fminf(*v_min, hypotf(st.vel_ned[0], st.vel_ned[1])); }
+        *wall_d = fminf(*wall_d, hypotf(st.pos_ned[1] - 9.0f, fmaxf(fabsf(st.pos_ned[0] - 20.0f) - 3.0f, 0.0f)));
+    }
+    assert(!FC_Mission_Active(&m));
+}
+
+static void test_avoid_flies_past_waypoints(void)
+{
+    float v, miss, wd, vh, mh, vw, mw, ww;
+    uint32_t e, eh, ew;
+    fly_past_waypoint(false, 0.0f, &v, &miss, &wd, &e);
+    fly_past_waypoint(false, 1.0f, &vh, &mh, &wd, &eh);
+    fly_past_waypoint(true, 0.0f, &vw, &mw, &ww, &ew);
+    printf("test_avoid_flies_past_waypoints: open %.2f m/s at %.2f m, hold 1 s %.2f m/s at %.2f m, "
+           "wall behind %.2f m/s at %.2f m (route made early %u x, wall %.2f m)\n", v, miss, vh, mh, vw, mw, (unsigned)ew, ww);
+    assert(v > 1.2f && miss < 0.8f);        /* rounded, inside the acceptance radius */
+    assert(vh < 0.1f && mh < 0.05f);        /* a hold time still means: stop on it */
+    assert(ew >= 1U && vw > 0.8f && mw < 0.8f && ww > 1.0f);  /* the way round is known before the waypoint */
+}
+
+/* a waypoint inside the margin of a wall: its leg always looks blocked. The route
+ * found again and again is the one being flown: it must not restart the leg */
+static void test_avoid_keeps_same_route(void)
+{
+    fc_mission_t m;
+    fc_estimator_state_t st;
+    fc_avoid_t av;
+    float wall[2 * 4];
+    memset(&st, 0, sizeof(st));
+    st.pos_valid = 1U;
+    st.pos_ned[2] = -5.0f;
+    FC_Planner_Init(0.0f, 0.0f, 1.5f);
+    for (int k = 0; k < 4; k++) { wall[2 * k] = 14.25f; wall[2 * k + 1] = 0.75f + 0.5f * (float)k; }
+    FC_Planner_Seed(wall, 4U);
+    FC_Avoid_Init(&av, 15.0f);
+    FC_Mission_Init(&m);
+    assert(FC_Mission_Append(&m, FC_MISSION_NAV_WAYPOINT, 0, 0, 0, NAN, 5.0f, 0.0f, 5.0f));
+    assert(FC_Mission_Append(&m, FC_MISSION_NAV_WAYPOINT, 0, 0, 0, NAN, 15.0f, 0.0f, 5.0f));
+    assert(FC_Mission_Start(&m, &st));
+    for (int k = 0; k < 250; k++) { (void)FC_Avoid_Update(&av, &m, &st, 0.02f); }
+    printf("test_avoid_keeps_same_route: %u re-plans in 5 s, %u detours\n", (unsigned)av.replans, (unsigned)(m.count - 2U));
+    assert(m.count > 2U);
+    assert(av.replans == 1U);
+}
+
+/* on a planned route, a few tenths of a metre inside the margin: carry on. A new
+ * corner 2 m ahead at 5 m/s threw the vehicle 3 m off (Gazebo). An obstacle that
+ * really blocks the leg still gets a new route. */
+static void test_avoid_route_hysteresis(void)
+{
+    const fc_mission_item_t corner = { FC_MISSION_NAV_WAYPOINT, 0, 0, 2.0f, NAN, 0.5f, 0.0f, 5.0f, FC_MISSION_ITEM_DETOUR, 0.0f };
+    uint32_t made[2];
+    for (int blocked = 0; blocked < 2; blocked++) {
+        fc_mission_t m;
+        fc_estimator_state_t st;
+        fc_avoid_t av;
+        float wall[2 * 4];
+        memset(&st, 0, sizeof(st));
+        st.pos_valid = 1U;
+        st.pos_ned[0] = 1.0f;
+        st.pos_ned[2] = -5.0f;
+        FC_Planner_Init(0.0f, 0.0f, 1.5f);
+        for (int k = 0; k < 4; k++) { wall[2 * k] = 8.25f; wall[2 * k + 1] = (blocked ? 0.75f : 1.25f) + 0.5f * (float)k; }
+        FC_Planner_Seed(wall, 4U);
+        assert(!FC_Planner_PathClear(1.0f, 0.0f, 20.0f, 0.0f, 15.0f));
+        FC_Avoid_Init(&av, 15.0f);
+        FC_Mission_Init(&m);
+        assert(FC_Mission_Append(&m, FC_MISSION_NAV_WAYPOINT, 0, 0, 0, NAN, 20.0f, 0.0f, 5.0f));
+        assert(FC_Mission_Insert(&m, 0U, &corner));
+        assert(FC_Mission_Start(&m, &st));
+        m.index = 1U;                       /* the detour corner is behind, on the last leg */
+        for (int k = 0; k < 50; k++) { (void)FC_Avoid_Update(&av, &m, &st, 0.02f); }
+        made[blocked] = av.replans;
+    }
+    printf("test_avoid_route_hysteresis: 1.25 m clear %u re-plans, 0.75 m %u\n", (unsigned)made[0], (unsigned)made[1]);
+    assert(made[0] == 0U && made[1] >= 1U);
+}
+
+/* a map remembered from an earlier flight: planned round before anything is seen,
+ * and the lidar still overrules it when the obstacle is gone */
+static void test_planner_seed(void)
+{
+    float wall[2 * 25];
+    float pts[2 * FC_PLANNER_MAX_PTS];
+    float r[72];
+    FC_Planner_Init(0.0f, 0.0f, 1.5f);
+    for (int k = 0; k < 25; k++) { wall[2 * k] = 20.25f; wall[2 * k + 1] = -5.75f + 0.5f * (float)k; }
+    wall[0] = 500.0f;                                   /* off the map: ignored */
+    FC_Planner_Seed(wall, 25U);
+    assert(FC_Planner_OccupiedCount() == 24U);
+    assert(!FC_Planner_PathClear(0.0f, 0.0f, 30.0f, 0.0f, 0.0f));
+    const int n = FC_Planner_Plan(0.0f, 0.0f, NAN, 30.0f, 0.0f, pts, FC_PLANNER_MAX_PTS);
+    assert(n >= 2);
+    for (int k = 0; k < 72; k++) { r[k] = INFINITY; }
+    for (int k = 0; k < 20; k++) {
+        FC_Planner_AddScan(r, 72U, 0.0f, 6.2831853f / 72.0f, 15.0f, 16.0f, 0.0f, 0.0f);
+    }
+    assert(FC_Planner_PathClear(0.0f, 0.0f, 30.0f, 0.0f, 0.0f));
+    printf("test_planner_seed: %d points round a remembered wall, removed once seen gone OK\n", n);
+}
+
 static void test_avoid_replan_and_decisions(void)
 {
     fc_mission_config_t cfg;
@@ -2065,6 +2206,7 @@ static void test_avoid_replan_and_decisions(void)
     /* fly: scan every step, the wall gets mapped, the leg is re-planned */
     float t = 0.0f;
     float min_clear = 1e9f;
+    float miss = 1e9f;
     while (FC_Mission_Active(&m) && t < 200.0f) {
         scan_wall(st.pos_ned[0], st.pos_ned[1], 0.0f, r, 72, 15.0f);
         FC_Planner_AddScan(r, 72, 0.0f, 6.2831853f / 72.0f, 15.0f, st.pos_ned[0], st.pos_ned[1], 0.0f);
@@ -2079,6 +2221,7 @@ static void test_avoid_replan_and_decisions(void)
         const float d = sqrtf((st.pos_ned[0] - 10.0f) * (st.pos_ned[0] - 10.0f) +
                               (st.pos_ned[1] - e) * (st.pos_ned[1] - e));
         if (d < min_clear) { min_clear = d; }
+        miss = fminf(miss, hypotf(st.pos_ned[0] - 20.0f, st.pos_ned[1]));
         t += dt;
         if (FC_Mission_Index(&m) >= 1U && m.items[FC_Mission_Index(&m)].cmd == FC_MISSION_NAV_RETURN_TO_LAUNCH) {
             break;
@@ -2087,7 +2230,7 @@ static void test_avoid_replan_and_decisions(void)
     assert(av.replans >= 1U);
     assert(m.revision != rev0);
     assert(min_clear > 1.0f);
-    assert(NEAR(st.pos_ned[0], 20.0f, 0.9f) && NEAR(st.pos_ned[1], 0.0f, 0.9f));
+    assert(miss < 0.8f);                    /* flown past, inside the acceptance radius */
 
     /* decisions while paused */
     FC_Mission_Pause(&m, true);
@@ -3447,6 +3590,39 @@ static void test_mission_corner_speed_limits(void)
     assert(a90 > 2.0f);                     /* and not slower than needed */
 }
 
+/* the firmware has no obstacle map: it rounds the plain waypoints of an upload */
+static void test_mission_round_waypoints(void)
+{
+    fc_mission_config_t cfg;
+    fc_mission_t m;
+    fc_estimator_state_t st;
+    fc_position_setpoint_t sp;
+    float v_min = 99.0f, miss = 99.0f;
+    FC_Mission_ConfigDefault(&cfg);
+    memset(&st, 0, sizeof(st));
+    st.pos_valid = 1U;
+    st.pos_ned[2] = -5.0f;
+    FC_Mission_Init(&m);
+    assert(FC_Mission_Append(&m, FC_MISSION_NAV_WAYPOINT, 0, 0, 0, NAN, 20, 0, 5.0f));      /* rounded */
+    assert(FC_Mission_Append(&m, FC_MISSION_NAV_WAYPOINT, 2.0f, 0, 0, NAN, 20, 20, 5.0f));  /* hold: stop */
+    assert(FC_Mission_Append(&m, FC_MISSION_NAV_WAYPOINT, 0, 0, 0, NAN, 0, 20, 5.0f));      /* climb next: stop */
+    assert(FC_Mission_Append(&m, FC_MISSION_NAV_WAYPOINT, 0, 0, 0, NAN, 0, 10, 8.0f));      /* landing next: stop */
+    assert(FC_Mission_Append(&m, FC_MISSION_NAV_LAND, 0, 0, 0, NAN, 5, 10, 0));
+    FC_Mission_RoundWaypoints(&m);
+    assert(m.items[0].cut > 0.0f);
+    for (int i = 1; i < 5; i++) { assert(m.items[i].cut == 0.0f); }
+    assert(FC_Mission_Start(&m, &st));
+    for (int k = 0; (FC_Mission_Index(&m) < 2U) && (k < 40000); k++) {
+        assert(FC_Mission_Update(&cfg, &m, &st, 0.002f, &sp));
+        for (int i = 0; i < 3; i++) { st.pos_ned[i] = sp.position_ned[i]; }
+        const float d = hypotf(st.pos_ned[0] - 20.0f, st.pos_ned[1]);
+        miss = fminf(miss, d);
+        if (d < 2.0f) { v_min = fminf(v_min, hypotf(sp.velocity_ned[0], sp.velocity_ned[1])); }
+    }
+    printf("test_mission_round_waypoints: %.2f m/s at %.2f m\n", v_min, miss);
+    assert(FC_Mission_Index(&m) == 2U && v_min > 1.2f && miss < 0.8f);
+}
+
 static void test_mission_detour_corner_rounding(void)
 {
     float v_min_corner, closest, t;
@@ -3586,12 +3762,17 @@ int main(void)
     test_mission_loiter_approach_no_cut_in();
     test_mission_qgc_paths();
     test_planner_detour_and_block();
+    test_avoid_flies_past_waypoints();
+    test_planner_seed();
+    test_avoid_route_hysteresis();
+    test_avoid_keeps_same_route();
     test_avoid_replan_and_decisions();
     test_avoid_stuck_forces_replan();
     test_estimator_no_bias_learning_in_air();
     test_planner_escape_keeps_clear();
     test_planner_no_shortcut_through_wall();
     test_mission_detour_corner_rounding();
+    test_mission_round_waypoints();
     test_mission_corner_speed_limits();
     test_mission_bend_right_before_a_stop();
     test_mission_circle_acceleration();
