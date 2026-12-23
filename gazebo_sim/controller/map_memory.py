@@ -25,6 +25,7 @@ def same(a, b):
 TUNED = {'acc_xy': (1.5, 3.0, 0.25), 'climb_rate': (0.3, 0.8, 0.5)}
 MIN_CLEAR_M = 0.75      # lidar range below this: not safe
 MAX_ERR_M = 1.5         # further than this from the setpoint: not safe
+MAX_OVER_M = 0.5        # higher than this above the mission altitude: climb not safe
 RUNS = 2                # flights per value: equal flights differ by several seconds
 GAIN = 0.98             # faster by 2 % at least: less is noise
 
@@ -36,7 +37,7 @@ class Tuner:
         self.p = {k: dict({'best': v[0], 'step': v[2], 'score': None, 'now': v[0], 'runs': []},
                           **d.get('p', {}).get(k, {})) for k, v in TUNED.items()}
         if d.get('flying'):             # took off and never landed: counts as unsafe
-            self.result({}, False)
+            self.result({}, TUNED)
         self.flying = False
 
     def state(self):
@@ -47,13 +48,14 @@ class Tuner:
         self.flying = True
         return {k: q['now'] for k, q in self.p.items()}
 
-    def result(self, times, safe):
-        """times: seconds of the part of the flight each limit drives."""
+    def result(self, times, unsafe=()):
+        """times: seconds of the part of the flight each limit drives.
+        unsafe: the limits to blame for an unsafe flight; the others are scored."""
         self.flights += 1
         self.flying = False
         for k, q in self.p.items():
             trial = q['now'] != q['best']
-            if safe:
+            if k not in unsafe:
                 q['runs'].append(times[k])
                 if len(q['runs']) < RUNS:
                     continue
@@ -153,26 +155,26 @@ if __name__ == '__main__':
             f.write('{')
         assert MapMemory(d).load(A) == 2        # a damaged file is skipped
 
-        def fly(cruise, climb, safe=True, land=True):
+        def fly(cruise, climb, unsafe=(), land=True):
             m = MapMemory(d)
             m.load(A)
             p = m.tuner.start()
             m.save()
             if land:
-                m.tuner.result({'acc_xy': cruise, 'climb_rate': climb}, safe)
+                m.tuner.result({'acc_xy': cruise, 'climb_rate': climb}, unsafe)
                 m.save()
-            return p['acc_xy'], round(p['climb_rate'], 4)
+            return round(p['acc_xy'], 4), round(p['climb_rate'], 4)
         assert fly(80, 16) == fly(90, 16) == (1.5, 0.3)     # the first flights change nothing
         assert fly(84, 12) == fly(85, 12) == (1.875, 0.45)  # climb faster: kept. cruise 1 %: noise
         assert fly(70, 9) == (1.6875, 0.675)
-        assert fly(70, 9, safe=False) == (1.6875, 0.675)    # fast but unsafe: both undone
-        fly(0, 0, land=False)
+        assert fly(70, 9, unsafe=['acc_xy']) == (1.6875, 0.675)     # only what caused it is undone
+        assert fly(70, 8.8, land=False) == (1.5938, 0.8)    # never landed: both undone
         m = MapMemory(d)
         m.load(A)
-        assert m.tuner.p['acc_xy']['best'] == 1.5 and abs(m.tuner.p['climb_rate']['best'] - 0.45) < 1e-6
-        assert m.tuner.flights == 7 and m.tuner.p['climb_rate']['step'] < 0.2   # never landed: unsafe
+        assert m.tuner.p['acc_xy']['best'] == 1.5 and abs(m.tuner.p['climb_rate']['best'] - 0.675) < 1e-6
+        assert m.tuner.flights == 7 and m.tuner.p['climb_rate']['step'] == 0.25
         for _ in range(40):
             p = fly(999, 999)
             assert p[0] <= 3.0 and p[1] <= 0.8
-        assert p == (1.5, 0.45)                             # nothing left to try: flies the best
+        assert p == (1.5, 0.675)                            # nothing left to try: flies the best
     print('map_memory: OK')

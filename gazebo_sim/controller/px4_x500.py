@@ -645,7 +645,7 @@ QGC_ROUTE_MIN_S = 1.0
 if AVOID:
     from lidar_sim import GzLidar, GzRange, LidarSim
     from viz_markers import MarkerViz
-    from map_memory import MAX_ERR_M, MIN_CLEAR_M, MapMemory
+    from map_memory import MAX_ERR_M, MAX_OVER_M, MIN_CLEAR_M, MapMemory
 VIZ = None          # avoidance drawn in the Gazebo GUI (GZ_VIZ=0 to turn off)
 DECISION_NAME = {1: 'bay tiep', 2: 'ha canh tai cho', 3: 've diem dau chang', 4: 've Home'}
 
@@ -1209,7 +1209,7 @@ def main():
     memory = MapMemory(MAP_DIR) if AVOID else None
     memory_next = 0.0
     acc_xy_max = ACC_XY
-    learn = None             # [lowest lidar range, largest setpoint error, climb time] while learning
+    learn = None             # [lowest lidar range, largest setpoint error, climb time, climb overshoot] while learning
     map_alt = None           # the 2-D obstacle map is valid for one flight level
     last_revision = 0
     _explores_seen = 0
@@ -1538,7 +1538,7 @@ def main():
                         memory.save()               # a trial that never lands counts as unsafe
                         acc_xy_max, msn_cfg.climb_rate = tuned['acc_xy'], tuned['climb_rate']
                         pos_cfg.lim_vel_up = msn_cfg.climb_rate     # its own limit was the one that counted
-                        learn = [float('inf'), 0.0, None]
+                        learn = [float('inf'), 0.0, None, 0.0]
                         log_event(now, 'learn_try', 'flight=%d acc_xy=%.2f climb=%.2f' % (
                             memory.tuner.flights + 1, acc_xy_max, msn_cfg.climb_rate))
                     QGC_LINK.set_progress(0)
@@ -1668,11 +1668,12 @@ def main():
                 log_event(now, 'touchdown', 'z=%.3f vz=%.2f' % (z, vz))
                 if memory is not None:
                     if learn is not None:
-                        safe = learn[0] >= MIN_CLEAR_M and learn[1] <= MAX_ERR_M
+                        unsafe = ((['acc_xy'] if learn[0] < MIN_CLEAR_M or learn[1] > MAX_ERR_M else []) +
+                                  (['climb_rate'] if learn[3] > MAX_OVER_M else []))
                         climb_s = learn[2] or 0.0
-                        memory.tuner.result({'climb_rate': climb_s, 'acc_xy': now - t_start - climb_s}, safe)
-                        msg = '%.1f s (leo %.1f s), gan nhat %.2f m, lech %.2f m%s | tot nhat: %s' % (
-                            now - t_start, climb_s, learn[0], learn[1], '' if safe else ' KHONG AN TOAN',
+                        memory.tuner.result({'climb_rate': climb_s, 'acc_xy': now - t_start - climb_s}, unsafe)
+                        msg = '%.1f s (leo %.1f s), gan nhat %.2f m, lech %.2f m, vot len %.2f m%s | tot nhat: %s' % (
+                            now - t_start, climb_s, learn[0], learn[1], learn[3], ' KHONG AN TOAN: ' + '+'.join(unsafe) if unsafe else '',
                             ' '.join('%s=%.2f' % (k, q['best']) for k, q in memory.tuner.p.items()))
                         print('-> hoc: ' + msg, flush=True)
                         log_event(now, 'learn_result', msg)
@@ -1908,6 +1909,8 @@ def main():
                 _lib.FC_Avoid_ConstrainDown(ctypes.byref(avoid), ctypes.byref(state), ctypes.byref(sp),
                                             ctypes.c_float(RANGE_DOWN.read()), ctypes.c_float(dt))
             if learn is not None and z > 1.5 and mission_started:
+                if learn[2] is not None and now - t_start < learn[2] + 5.0:     # just climbed
+                    learn[3] = max(learn[3], -state.pos_ned[2] + sp.position_ned[2])
                 learn[1] = max(learn[1], math.hypot(sp.position_ned[0] - state.pos_ned[0],
                                                     sp.position_ned[1] - state.pos_ned[1]))
             # never much faster than the mission speed, whatever the position

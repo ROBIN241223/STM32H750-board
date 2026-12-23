@@ -426,8 +426,7 @@ static bool prepare_flyby(fc_avoid_t *avoid, fc_mission_t *m, uint32_t g, float 
         ((m->items[g2].cmd == FC_MISSION_NAV_WAYPOINT) && (fabsf(alt - it->z) > 0.1f))) {
         return false;
     }
-    /* a sharp turn is as good as a stop anyway: leave it to the full search from the
-     * waypoint, with all the lidar sees there */
+    /* turning straight back: a stop, and the full search from there */
     const float bn = (g > m->index) ? m->items[g - 1U].x : pn;
     const float be = (g > m->index) ? m->items[g - 1U].y : pe;
     if (!gentle_turn(bn, be, it->x, it->y, n, e)) {
@@ -477,8 +476,9 @@ static bool prepare_flyby(fc_avoid_t *avoid, fc_mission_t *m, uint32_t g, float 
     float galt;
     (void)leg_goal(m, g + 1U, &gn, &ge, &galt);
     const float corner[6] = { bn, be, m->items[g].x, m->items[g].y, gn, ge };
-    const bool open = corner_clear(corner, 3, 1) > (FC_MISSION_CORNER_CLEAR_M + FC_MISSION_FLYBY_M);
-    m->items[g].cut = (open && gentle_turn(bn, be, corner[2], corner[3], gn, ge)) ? FC_MISSION_FLYBY_M : 0.0f;
+    const float room = corner_clear(corner, 3, 1) - FC_MISSION_CORNER_CLEAR_M;
+    m->items[g].cut = ((room >= FC_AVOID_FLYBY_MIN_M) && gentle_turn(bn, be, corner[2], corner[3], gn, ge)) ?
+                      fminf(room, FC_MISSION_FLYBY_M) : 0.0f;
     return changed;
 }
 
@@ -927,9 +927,9 @@ void FC_Avoid_Constrain(fc_avoid_t *avoid, const fc_estimator_state_t *state,
     const float ffn = isfinite(sp->velocity_ned[0]) ? sp->velocity_ned[0] : 0.0f;
     const float ffe = isfinite(sp->velocity_ned[1]) ? sp->velocity_ned[1] : 0.0f;
     /* what the position controller will ask for */
-    const float vn = kp_xy * (sp->position_ned[0] - pn) + ffn;
-    const float ve = kp_xy * (sp->position_ned[1] - pe) + ffe;
-    const float v = sqrtf(vn * vn + ve * ve);
+    float vn = kp_xy * (sp->position_ned[0] - pn) + ffn;
+    float ve = kp_xy * (sp->position_ned[1] - pe) + ffe;
+    float v = sqrtf(vn * vn + ve * ve);
     avoid->cp_v_allow = -1.0f;
     if (v < 0.05f) {
         return;
@@ -938,6 +938,17 @@ void FC_Avoid_Constrain(fc_avoid_t *avoid, const fc_estimator_state_t *state,
     const float ue = ve / v;
     const bool blind = -state->pos_ned[2] < FC_AVOID_SENSE_ALT_M;
     float L = blind ? 0.0f : free_length(pn, pe, un, ue);
+    const float vff = hypotf(ffn, ffe);
+    const float catch_up = vff + FC_AVOID_CATCHUP_V;
+    if ((L >= FC_AVOID_LOOK_M) && (vff > 0.05f) && (v > catch_up)) {
+        /* far behind a moving reference, nothing in the way: a nearer position
+         * asks for less speed (obstacles limit it below) */
+        v = catch_up;
+        vn = un * v;
+        ve = ue * v;
+        sp->position_ned[0] = pn + (vn - ffn) / kp_xy;
+        sp->position_ned[1] = pe + (ve - ffe) / kp_xy;
+    }
     const float allow = blind ? FC_AVOID_BLIND_SPEED : brake_speed(L);   /* no lidar scans low down */
     if (v <= allow) {
         return;

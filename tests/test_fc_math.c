@@ -2042,7 +2042,8 @@ static void test_avoid_stuck_forces_replan(void)
 
 /* an L of two mission legs, the second one blocked by a wall across N = 20 or not:
  * how fast the vehicle passes the waypoint at (20, 0) and how close */
-static void fly_past_waypoint(bool wall, float hold_s, float *v_min, float *miss, float *wall_d, uint32_t *early)
+static void fly_past_waypoint(bool wall, float hold_s, float n2, float e2, float *v_min, float *miss, float *wall_d,
+                              uint32_t *early, float *t_end)
 {
     fc_mission_config_t cfg;
     fc_mission_t m;
@@ -2059,11 +2060,12 @@ static void fly_past_waypoint(bool wall, float hold_s, float *v_min, float *miss
     FC_Avoid_Init(&av, 15.0f);
     FC_Mission_Init(&m);
     assert(FC_Mission_Append(&m, FC_MISSION_NAV_WAYPOINT, hold_s, 0, 0, NAN, 20.0f, 0.0f, 6.0f));
-    assert(FC_Mission_Append(&m, FC_MISSION_NAV_WAYPOINT, 0, 0, 0, NAN, 20.0f, 20.0f, 6.0f));
+    assert(FC_Mission_Append(&m, FC_MISSION_NAV_WAYPOINT, 0, 0, 0, NAN, n2, e2, 6.0f));
     assert(FC_Mission_Start(&m, &st));
     *v_min = *miss = *wall_d = 99.0f;
     *early = 0U;
     for (float t = 0.0f; FC_Mission_Active(&m) && (t < 90.0f); t += dt) {
+        *t_end = t;
         for (int k = 0; k < 180; k++) {     /* wall E = 9, N 17..23 */
             const float a = (float)k * 6.2831853f / 180.0f;
             const float d = (9.0f - st.pos_ned[1]) / fmaxf(sinf(a), 1e-3f);
@@ -2090,9 +2092,15 @@ static void test_avoid_flies_past_waypoints(void)
 {
     float v, miss, wd, vh, mh, vw, mw, ww;
     uint32_t e, eh, ew;
-    fly_past_waypoint(false, 0.0f, &v, &miss, &wd, &e);
-    fly_past_waypoint(false, 1.0f, &vh, &mh, &wd, &eh);
-    fly_past_waypoint(true, 0.0f, &vw, &mw, &ww, &ew);
+    float vs, ms, ts, vb, mb, tb, t, th;
+    fly_past_waypoint(false, 0.0f, 20.0f, 20.0f, &v, &miss, &wd, &e, &t);
+    fly_past_waypoint(false, 1.0f, 20.0f, 20.0f, &vh, &mh, &wd, &eh, &th);
+    fly_past_waypoint(true, 0.0f, 20.0f, 20.0f, &vw, &mw, &ww, &ew, &t);
+    fly_past_waypoint(false, 0.0f, 6.0f, 14.0f, &vs, &ms, &wd, &e, &ts);    /* 135 deg */
+    fly_past_waypoint(false, 0.0f, 0.0f, 0.5f, &vb, &mb, &wd, &e, &tb);     /* back: a stop */
+    printf("test_avoid_flies_past_waypoints: 135 deg %.2f m/s at %.2f m, straight back %.2f m/s at %.2f m in %.1f s\n", vs, ms, vb, mb, tb);
+    assert(vs > 0.3f && ms < 0.8f);         /* a sharp turn in the open: slow, but no stop */
+    assert(mb < 0.35f && tb < 20.0f);       /* turned round without waiting for a full settle */
     printf("test_avoid_flies_past_waypoints: open %.2f m/s at %.2f m, hold 1 s %.2f m/s at %.2f m, "
            "wall behind %.2f m/s at %.2f m (route made early %u x, wall %.2f m)\n", v, miss, vh, mh, vw, mw, (unsigned)ew, ww);
     assert(v > 1.2f && miss < 0.8f);        /* rounded, inside the acceptance radius */
@@ -2123,6 +2131,34 @@ static void test_avoid_keeps_same_route(void)
     printf("test_avoid_keeps_same_route: %u re-plans in 5 s, %u detours\n", (unsigned)av.replans, (unsigned)(m.count - 2U));
     assert(m.count > 2U);
     assert(av.replans == 1U);
+}
+
+/* behind its reference after a tight place, the vehicle catches up gently: at
+ * most FC_AVOID_CATCHUP_V above the reference's own speed (it came in at 5.5 m/s
+ * behind a 3.7 m/s reference and ran 2.4 m past the stop, Gazebo) */
+static void test_avoid_catch_up_limited(void)
+{
+    fc_avoid_t av;
+    fc_estimator_state_t st;
+    fc_position_setpoint_t sp;
+    memset(&st, 0, sizeof(st));
+    memset(&sp, 0, sizeof(sp));
+    st.pos_valid = 1U;
+    st.pos_ned[2] = -5.0f;
+    FC_Planner_Init(0.0f, 0.0f, 1.5f);
+    FC_Avoid_Init(&av, 15.0f);
+    sp.position_ned[0] = 3.0f;
+    sp.position_ned[2] = -5.0f;
+    sp.velocity_ned[0] = 3.0f;
+    sp.acceleration_ned[0] = -2.0f;
+    FC_Avoid_Constrain(&av, &st, &sp, 1.0f);
+    const float v = 1.0f * (sp.position_ned[0] - st.pos_ned[0]) + sp.velocity_ned[0];
+    printf("test_avoid_catch_up_limited: %.2f m/s asked behind a 3 m/s reference\n", v);
+    assert(NEAR(v, 3.0f + FC_AVOID_CATCHUP_V, 0.01f));
+    assert(NEAR(sp.acceleration_ned[0], -2.0f, 1e-6f));     /* the reference's braking stays */
+    sp.position_ned[0] = 0.5f;
+    FC_Avoid_Constrain(&av, &st, &sp, 1.0f);
+    assert(NEAR(sp.position_ned[0], 0.5f, 1e-6f));          /* a normal lag is left alone */
 }
 
 /* on a planned route, a few tenths of a metre inside the margin: carry on. A new
@@ -3765,6 +3801,7 @@ int main(void)
     test_avoid_flies_past_waypoints();
     test_planner_seed();
     test_avoid_route_hysteresis();
+    test_avoid_catch_up_limited();
     test_avoid_keeps_same_route();
     test_avoid_replan_and_decisions();
     test_avoid_stuck_forces_replan();

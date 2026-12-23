@@ -482,14 +482,20 @@ static float move_ref(const fc_mission_config_t *config, fc_mission_t *mission,
     return d - step;
 }
 
-/* the smoothed setpoint has arrived on the (stopped) reference */
+/* the smoothed setpoint has arrived on the (stopped) reference: fully, or near
+ * enough to turn round on a waypoint that only has to be passed */
 static bool smoother_settled(const fc_mission_t *mission)
 {
+    const fc_mission_item_t *it = &mission->items[mission->index];
+    const uint32_t next = ((mission->index + 1U) < mission->count) ? it[1].cmd : FC_MISSION_NAV_LAND;
+    const bool pass = (it->cmd == FC_MISSION_NAV_WAYPOINT) && !(it->p1 > 0.0f) &&
+                      ((it->flags & FC_MISSION_ITEM_PAUSE_AFTER) == 0U) &&
+                      ((next == FC_MISSION_NAV_WAYPOINT) || (next == FC_MISSION_NAV_RETURN_TO_LAUNCH));
     if (mission->sm_init == 0U) {
         return true;
     }
-    return (hypotf(mission->sm_p[0] - mission->ref_x, mission->sm_p[1] - mission->ref_y) < 0.05f) &&
-           (hypotf(mission->sm_v[0], mission->sm_v[1]) < 0.1f);
+    return (hypotf(mission->sm_p[0] - mission->ref_x, mission->sm_p[1] - mission->ref_y) < (pass ? 0.3f : 0.05f)) &&
+           (hypotf(mission->sm_v[0], mission->sm_v[1]) < (pass ? 0.6f : 0.1f));
 }
 
 static bool update_raw(const fc_mission_config_t *config, fc_mission_t *mission,
@@ -810,7 +816,7 @@ static bool update_raw(const fc_mission_config_t *config, fc_mission_t *mission,
             hold_target = 0.6f;   /* settle before the LAND leg */
         }
         /* always settle briefly before moving on */
-        if (hold_target < 0.1f) { hold_target = 0.1f; }
+        if (hold_target < 0.1f) { hold_target = (it->cmd == FC_MISSION_NAV_WAYPOINT) ? 0.02f : 0.1f; }
 
         if (corner_leg) {
             /* rounded detour corner: next leg once the curve is flown,
