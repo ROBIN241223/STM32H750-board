@@ -10,8 +10,9 @@ For every leg it reports how far the vehicle was from the commanded path:
       the previous point, and the closest approach to the goal point
   LOITER: distance from the circle (|r - R|) while on the circle, the turn
       direction and the angle travelled
-After an onboard re-plan ('replan' event) the legs are checked against the
-route the vehicle actually had to fly; --wall (same spec as gcs_emulator.py)
+After an onboard re-plan ('replan' event) the firmware rounds the corners and
+swings smoothly onto the new route, so those legs are checked against the
+setpoints it commanded (within SP_WINDOW_S), not the straight lines; --wall (same spec as gcs_emulator.py)
 also reports the closest approach to each spawned obstacle.
 Usage: python3 check_track.py [FLIGHT.csv] [--wall N,E,LEN,THICK,H[,YAW]]
 """
@@ -63,6 +64,13 @@ def wall_dist(n, e, w):
 
 
 WALLS = []
+SP_WINDOW_S = 2.0
+
+
+def path_dist(p, sps):
+    """Distance from the vehicle to the path its setpoint drew around that time."""
+    near = [s for s in sps if abs(s[0] - p[0]) <= SP_WINDOW_S]
+    return min(seg_dist((p[1], p[2]), a[1:], b[1:]) for a, b in zip(near, near[1:])) if len(near) > 1 else math.inf
 
 
 def main():
@@ -111,11 +119,14 @@ def main():
                 i = ii
         return rv, i
     per = {}
+    sps = []            # commanded (t, N, E); the log holds sp_x = -N, sp_y = -E
     for r in rows:
         try:
             t = float(r['t']); n = float(r['x']); e = -float(r['y']); z = float(r['z'])
         except (KeyError, ValueError):
             continue
+        if r.get('sp_x') and r.get('sp_y'):
+            sps.append((t, -float(r['sp_x']), -float(r['sp_y'])))
         per.setdefault(seg_at(t), []).append((t, n, e, z, float(r['roll_deg']), float(r['pitch_deg'])))
     track = [p for k in sorted(per) for p in per[k]]
     ok = True
@@ -155,13 +166,16 @@ def main():
             N, E = 0.0, 0.0
         if math.hypot(pts[0][1] - prev[0], pts[0][2] - prev[1]) > 1.5:
             prev = (pts[0][1], pts[0][2])     # leg entered mid-way (re-plan / decision)
-        xt = max(seg_dist((p[1], p[2]), prev, (N, E)) for p in pts)
+        if rv > 0:
+            xt = max(path_dist(p, sps) for p in pts)
+        else:
+            xt = max(seg_dist((p[1], p[2]), prev, (N, E)) for p in pts)
         closest = min(math.hypot(p[1] - N, p[2] - E) for p in pts)
         if superseded:
             good = xt < 1.5
             verdict = 'thay the boi quy dao moi' + ('' if good else ' FAIL')
         else:
-            good = xt < 1.5 and closest < 1.0
+            good = xt < 1.5 and (detour or closest < 1.0)     # detour corners are rounded, only mission points must be reached
             verdict = 'OK' if good else 'FAIL'
         ok &= good
         print('%-6s %-10s goal=(%+.1f,%+.1f) alt=%.1f | %5.1f-%5.1fs | lech duong max %.2f m | '
