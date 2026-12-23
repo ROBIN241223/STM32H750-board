@@ -49,9 +49,16 @@ void FC_Adapt_Reset(fc_adapt_t *a)
     }
 }
 
-bool FC_Adapt_ReplacesIntegrator(const fc_adapt_t *a)
+bool FC_Adapt_TakeIntegrator(fc_adapt_t *a, float rate_int[3])
 {
-    return (a != NULL) && (a->init != 0U) && ((a->dob_en != 0U) || (a->indi_en != 0U));
+    const bool take = (a != NULL) && (a->init != 0U) && ((a->dob_en != 0U) || (a->indi_en != 0U));
+    if (take && (rate_int != NULL)) {
+        for (uint32_t i = 0U; i < 3U; i++) {
+            a->d[i] -= rate_int[i] / a->k[i];   /* same torque as before, no bump */
+            rate_int[i] = 0.0f;
+        }
+    }
+    return take;
 }
 
 /* one axis: identify k from the parts of torque and acceleration that change */

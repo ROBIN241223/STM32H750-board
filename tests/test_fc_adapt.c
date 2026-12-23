@@ -46,6 +46,37 @@ static void plant_step(plant_t *p, const fc_adapt_t *a, const float u[3], float 
 
 typedef struct { float iae, peak, tv; } score_t;
 
+/* Gazebo regression: the PID integrator had learnt the off-centre load before the
+ * observer took over; frozen at that value it left a rate error, 5 deg of tilt */
+static void test_dob_takes_over_from_the_integrator(void)
+{
+    fc_adapt_t a;
+    fc_rate_config_t r;
+    plant_t p;
+    float angle = 0.0f, u[3] = { -0.08f, 0, 0 }, meas[3] = { 0 }, peak = 0.0f;
+    FC_Adapt_ConfigDefault(&a);
+    a.dob_en = 1U;
+    FC_RateControl_ConfigDefault(&r);
+    for (int i = 0; i < 3; i++) {
+        r.gain_rate_k[i] = 0.402f; r.gain_rate_p[i] = 0.24f; r.gain_rate_i[i] = 0.04f; r.gain_rate_d[i] = 0.0f;
+    }
+    memset(&p, 0, sizeof(p));
+    p.k = 1.0f; p.d[0] = 0.08f; p.act[0] = -0.08f;
+    r.rate_int[0] = -0.08f;
+    for (int n = 0; n < 3000; n++) {
+        const float rate_sp[3] = { -4.0f * angle, 0.0f, 0.0f };
+        float tq[3], out[3];
+        assert(FC_RateControl_Update(&r, rate_sp, meas, DT, FC_Adapt_TakeIntegrator(&a, r.rate_int), tq));
+        FC_Adapt_Update(&a, tq, meas, u, 1.0f, DT, true, out);
+        for (int i = 0; i < 3; i++) u[i] = fminf(fmaxf(out[i], -1.0f), 1.0f);
+        plant_step(&p, &a, u, meas);
+        angle += DT * p.w[0];
+        peak = fmaxf(peak, fabsf(angle));
+    }
+    printf("hand-over: angle %.4f rad, peak %.3f, integrator %.4f\n", angle, peak, r.rate_int[0]);
+    assert(fabsf(angle) < 0.01f && fabsf(r.rate_int[0]) < 0.005f && peak < 0.02f);
+}
+
 /* attitude hold (P) + rate PID + adapt on roll; disturbance steps in at 1 s */
 static score_t fly(fc_adapt_t *a, float k, float dist, float sp_amp)
 {
@@ -65,7 +96,7 @@ static score_t fly(fc_adapt_t *a, float k, float dist, float sp_amp)
         const float sp = sp_amp * ((fmodf(t, 2.0f) < 1.0f) ? 1.0f : -1.0f);
         float rate_sp[3] = { 4.0f * (sp - angle), 0.0f, 0.0f }, tq[3], out[3];
         p.d[0] = (t > 1.0f) ? dist : 0.0f;
-        assert(FC_RateControl_Update(&r, rate_sp, meas, DT, FC_Adapt_ReplacesIntegrator(a), tq));
+        assert(FC_RateControl_Update(&r, rate_sp, meas, DT, FC_Adapt_TakeIntegrator(a, r.rate_int), tq));
         FC_Adapt_Update(a, tq, meas, u, 1.0f, DT, true, out);
         for (int i = 0; i < 3; i++) u[i] = fminf(fmaxf(out[i], -1.0f), 1.0f);
         plant_step(&p, a, u, meas);
@@ -260,6 +291,100 @@ static void test_drag_feedforward(void)
     assert(NEAR(out.acc_sp_ned[1], -(0.1f * 8.0f + 0.02f * 10.0f * 8.0f), 1e-3f));
 }
 
+/* Gazebo regression: a second of saturated braking wound the integrator up; the vehicle
+ * then crossed the held point at 4 m/s with almost no braking and hit a pole. */
+static float hold_overshoot(float tilt_tau, float bias)
+{
+    fc_position_config_t c;
+    fc_estimator_state_t st;
+    fc_position_setpoint_t sp;
+    fc_position_out_t out;
+    FC_Position_ConfigDefault(&c);
+    c.tilt_tau_s = tilt_tau;
+    memset(&st, 0, sizeof(st));
+    memset(&sp, 0, sizeof(sp));
+    st.q_w = 1.0f;
+    st.pos_valid = 1U;
+    st.vel_ned[0] = 4.0f;
+    st.vel_ned[1] = 3.0f;
+    c.vel_int[0] = c.vel_int[1] = -bias;    /* learnt: an off-centre load, wind */
+    float a[2] = { 0 }, over = 0.0f, hold = 0.0f;
+    for (int n = 0; n < 6000; n++) {
+        if (n < 1000) {                 /* the obstacle layer: velocity only, back the way it came */
+            memcpy(sp.position_ned, st.pos_ned, sizeof(sp.position_ned));
+            sp.velocity_ned[0] = -4.4f;
+            sp.velocity_ned[1] = 0.0f;
+        } else if (n == 1000) {         /* then hold a point it can just stop at */
+            sp.velocity_ned[0] = 0.0f;
+            sp.position_ned[0] = hold = st.pos_ned[0] - ((bias < 0.0f) ? 8.0f : 2.0f);
+            sp.position_ned[1] = st.pos_ned[1];
+        }
+        assert(FC_Position_Update(&c, &st, &sp, DT, &out));
+        assert(hypotf(out.acc_sp_ned[0], out.acc_sp_ned[1]) <= c.lim_acc_h + 1e-3f);
+        for (int i = 0; i < 2; i++) {
+            a[i] += DT / 0.2f * (out.acc_sp_ned[i] - a[i]);
+            st.vel_ned[i] += DT * (a[i] + bias - 0.1f * st.vel_ned[i]);
+            st.pos_ned[i] += DT * st.vel_ned[i];
+        }
+        if (n > 1000) over = fmaxf(over, hold - st.pos_ned[0]);
+    }
+    assert(fabsf(st.pos_ned[0] - hold) < 0.3f);
+    return over;
+}
+
+/* 90 deg turn at 3 m/s with the mission's acceleration and jerk limits, the vehicle
+ * tilting with a lag: how far it is carried off the path */
+static float turn_drift(float tilt_tau, float plant_tau)
+{
+    fc_position_config_t c;
+    fc_estimator_state_t st;
+    fc_position_setpoint_t sp;
+    fc_position_out_t out;
+    float a[2] = { 0 }, lat = 0.0f, course = 0.0f, worst = 0.0f;
+    FC_Position_ConfigDefault(&c);
+    c.tilt_tau_s = tilt_tau;
+    memset(&st, 0, sizeof(st));
+    memset(&sp, 0, sizeof(sp));
+    st.q_w = 1.0f;
+    st.pos_valid = 1U;
+    st.vel_ned[0] = 3.0f;
+    for (int n = 0; n < 3000; n++) {
+        const float left = 1.5707963f - course;      /* still to turn; the ramp out takes lat^2 / (2 jerk v) */
+        const float want = (n > 500 && left > lat * lat / (2.0f * 8.0f * 3.0f)) ? 2.5f : 0.0f;
+        lat += fmaxf(-8.0f * DT, fminf(8.0f * DT, want - lat));
+        course += lat / 3.0f * DT;
+        sp.velocity_ned[0] = 3.0f * cosf(course);
+        sp.velocity_ned[1] = 3.0f * sinf(course);
+        sp.acceleration_ned[0] = -lat * sinf(course);
+        sp.acceleration_ned[1] = lat * cosf(course);
+        for (int i = 0; i < 2; i++) sp.position_ned[i] += DT * sp.velocity_ned[i];
+        assert(FC_Position_Update(&c, &st, &sp, DT, &out));
+        for (int i = 0; i < 2; i++) {
+            a[i] += DT / plant_tau * (out.acc_sp_ned[i] - a[i]);
+            st.vel_ned[i] += DT * a[i];
+            st.pos_ned[i] += DT * st.vel_ned[i];
+        }
+        worst = fmaxf(worst, hypotf(st.pos_ned[0] - sp.position_ned[0], st.pos_ned[1] - sp.position_ned[1]));
+    }
+    return worst;
+}
+static void test_turn_is_not_carried_wide(void)
+{
+    const float pid = turn_drift(0.0f, 0.25f), mpc = turn_drift(0.25f, 0.25f);
+    const float slow = turn_drift(0.25f, 0.35f), fast = turn_drift(0.25f, 0.15f);
+    printf("turn: carried off the path pid %.3f m, mpc %.3f m (tilt 40%% slower %.3f, faster %.3f)\n", pid, mpc, slow, fast);
+    assert(mpc < 0.05f && slow < 0.6f * pid && fast < 0.6f * pid);
+}
+static void test_no_windup_at_the_acceleration_limit(void)
+{
+    for (float bias = -1.5f; bias < 2.0f; bias += 1.5f) {
+        const float pid = hold_overshoot(0.0f, bias), mpc = hold_overshoot(0.25f, bias);
+        printf("windup, bias %+.1f m/s2: overshoot pid %.2f m, mpc %.2f m\n", bias, pid, mpc);
+        assert(mpc < 1.2f);
+        assert((bias < 0.0f) || (pid < 1.2f));   /* the P law does not plan its braking distance */
+    }
+}
+
 static void test_vmpc(void)
 {
     fc_vmpc_t m;
@@ -268,7 +393,7 @@ static void test_vmpc(void)
     const float z[2] = { 0, 0 };
     float ar[2] = { 0.7f, -0.4f }, acc[2];
     m.a[0] = ar[0]; m.a[1] = ar[1];
-    for (int i = 0; i < 200; i++) FC_Vmpc_Update(&m, z, z, ar, 3.0f, DT, acc);
+    for (int i = 0; i < 200; i++) FC_Vmpc_Update(&m, z, z, ar, z, 3.0f, DT, acc);
     assert(NEAR(acc[0], 0.7f, 0.02f) && NEAR(acc[1], -0.4f, 0.02f));
 
     /* 6 m step with a lagging tilt: limit respected, settles, little overshoot */
@@ -277,7 +402,7 @@ static void test_vmpc(void)
     ar[0] = ar[1] = 0.0f;
     for (int n = 0; n < 5000; n++) {
         const float e[2] = { p, 0 }, ed[2] = { v, 0 };
-        FC_Vmpc_Update(&m, e, ed, ar, 3.0f, DT, acc);
+        FC_Vmpc_Update(&m, e, ed, ar, z, 3.0f, DT, acc);
         assert(fabsf(acc[0]) <= 3.0f + 1e-4f && fabsf(acc[1]) < 1e-4f);
         peak = fmaxf(peak, fabsf(acc[0]));
         a += DT / 0.2f * (acc[0] - a);
@@ -294,6 +419,7 @@ int main(void)
 {
     test_off_is_transparent();
     test_dob_cancels_cog_offset();
+    test_dob_takes_over_from_the_integrator();
     test_indi_rejects_faster_than_dob();
     test_rls_finds_inertia();
     test_rls_hover_does_not_drift();
@@ -304,6 +430,8 @@ int main(void)
     test_battery_scale();
     test_drag_feedforward();
     test_vmpc();
+    test_no_windup_at_the_acceleration_limit();
+    test_turn_is_not_carried_wide();
     printf("ALL ADAPT TESTS PASSED\n");
     return 0;
 }

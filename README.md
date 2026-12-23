@@ -53,7 +53,7 @@ IMU ─► GPS, la bàn ─► estimator ─► mission ─► guard ─► vị
 |---|---|---|
 | Flash trong | `0x08000000` | bootloader (tối đa 16 KB) |
 | W25Q64 qua QSPI | `0x90000000` | app, chạy thẳng từ QSPI (tối đa 1008 KB) |
-| ITCM 64 KB | `0x00000000` | mã của vòng 500 Hz, `Reset_Handler` chép vào lúc khởi động |
+| ITCM 64 KB | `0x00000000` | mã của vòng 500 Hz, `Reset_Handler` chép vào lúc khởi động (đang dùng 55/64 KB) |
 | AXI RAM 512 KB | `0x24000000` | dữ liệu, heap FreeRTOS 128 KB |
 
 Bố cục W25Q64 (8 MB): app A `0x000000`, cấu hình OTA `0x0FC000`, app B `0x100000`, metadata `0x1FC000`.
@@ -164,6 +164,9 @@ GZ_MISSION='22 0 0 0 n 0 0 3.0 ; 21 0 0 0 n 0 0 0' \
 
 Mã lệnh theo MAVLink: 16 WAYPOINT, 18 LOITER_TURNS, 19 LOITER_TIME, 20 RTL, 21 LAND, 22 TAKEOFF.
 
+Mô phỏng bật sẵn các thuật toán bù tải và MPC vận tốc, trừ INDI; trên board chúng mặc định tắt. Đặt `GZ_CTRL=none` để
+bay giống cấu hình mặc định của board, hoặc chọn từng cái, ví dụ `GZ_CTRL=dob,drag`. Thêm `GZ_BATT=1` để mô phỏng pin sụt áp.
+
 **Bay bằng QGroundControl, có vật cản**
 
 ```bash
@@ -254,9 +257,9 @@ Tham số dùng tên PX4, giá trị mặc định nằm trong `Core/Src/fc_para
 | `fc_position`, `fc_attitude`, `fc_rate` | vòng vị trí/vận tốc, góc, tốc độ góc |
 | `fc_mixer` | chia lực ra motor; khi bão hòa ưu tiên roll/pitch, rồi lực nâng, rồi yaw |
 | `fc_hover` | ước lượng ga treo theo khối lượng |
-| `fc_adapt`, `fc_vmpc` | bù tải và nhiễu (DOB, RLS, INDI), MPC vận tốc. **Mặc định tắt**, phải đo khung máy trước |
+| `fc_adapt`, `fc_vmpc` | bù tải và nhiễu (DOB, RLS, INDI), MPC vận tốc. **Mặc định tắt**, phải đo khung máy trước, xem [cách bật](docs/GUIDE.md#các-thuật-toán-điều-khiển-thêm) |
 | `fc_land`, `fc_guard` | phát hiện chạm đất, bảo vệ khi nghiêng quá |
-| `fc_mission` | cất cánh, waypoint, loiter, RTL, hạ cánh |
+| `fc_mission` | cất cánh, waypoint, loiter, RTL, hạ cánh; giảm tốc trước cua theo độ cong, nhìn trước 3 cua/điểm dừng, chở nặng thì phanh nhẹ và sớm hơn |
 | `fc_gps`, `fc_compass`, `gps_parser` | lọc fix GPS, hiệu chuẩn la bàn, đọc NMEA/UBX |
 | `fc_planner`, `fc_avoid`, `fc_mpc`, `fc_rrt`, `fc_slam` | bản đồ, tìm đường, né vật cản, SLAM lidar (chỉ mô phỏng) |
 | `fc_sched`, `fc_orb`, `fc_param` | lập lịch, bus topic, tham số |

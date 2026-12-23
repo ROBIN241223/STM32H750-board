@@ -377,7 +377,7 @@ bool FC_Position_Update(fc_position_config_t *config, const fc_estimator_state_t
             ed[i] = state->vel_ned[i] - vel_ff[i];
             a_ref[i] = isfinite(setpoint->acceleration_ned[i]) ? setpoint->acceleration_ned[i] : 0.0f;
         }
-        FC_Vmpc_Update(&config->vmpc, e, ed, a_ref,
+        FC_Vmpc_Update(&config->vmpc, e, ed, a_ref, config->vel_int,
                        (config->lim_acc_h > 0.0f) ? config->lim_acc_h : config->gravity, dt, acc);
         acc_sp[0] = acc[0] + config->vel_int[0];
         acc_sp[1] = acc[1] + config->vel_int[1];
@@ -395,6 +395,15 @@ bool FC_Position_Update(fc_position_config_t *config, const fc_estimator_state_t
      * position error (e.g. entering a NAV_LOITER) never commands a violent tilt. */
     if (config->lim_acc_h > 0.0f) {
         float acc_h = sqrtf(acc_sp[0] * acc_sp[0] + acc_sp[1] * acc_sp[1]);
+        if ((acc_h > 0.98f * config->lim_acc_h) && isfinite(acc_h)) {
+            /* at the limit (the MPC stops just at it): do not integrate further into it.
+             * The ARW below cannot see this cap, only the thrust limits. */
+            const float push = (vel_err[0] * acc_sp[0] + vel_err[1] * acc_sp[1]) / (acc_h * acc_h);
+            if (push > 0.0f) {
+                vel_err[0] -= push * acc_sp[0];
+                vel_err[1] -= push * acc_sp[1];
+            }
+        }
         if ((acc_h > config->lim_acc_h) && isfinite(acc_h)) {
             acc_sp[0] *= config->lim_acc_h / acc_h;
             acc_sp[1] *= config->lim_acc_h / acc_h;

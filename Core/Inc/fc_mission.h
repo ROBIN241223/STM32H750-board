@@ -69,6 +69,7 @@ typedef struct {
     float land_alt;        /* altitude where LAND phase finishes (m, up) */
     float cruise_speed;    /* MPC_XY_CRUISE: horizontal mission speed (m/s) */
     float acc_xy;          /* horizontal accel of the reference point (m/s^2) */
+    float load_ratio;      /* mass / empty mass: above 1 brakes and corners gentler (0 = unknown) */
 } fc_mission_config_t;
 
 typedef struct {
@@ -92,6 +93,8 @@ typedef struct {
     float loiter_dir;      /* +1 clockwise (radius > 0), -1 counter-clockwise */
     float loiter_phase;    /* phase angle travelled on the circle (rad, signed) */
     float loiter_t;        /* seconds on the circle */
+    float loiter_om;       /* angular rate and ramp time of this circle, fixed on entry: the */
+    float loiter_ramp;     /* path is a function of time, changing them would make it jump */
     uint32_t paused;       /* 1: hold at the reference, do not advance */
     uint32_t revision;     /* incremented on every onboard change of items[] */
     float leg_start_x;     /* where the current (non-detour) leg began, NED north */

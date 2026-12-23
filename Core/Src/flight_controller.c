@@ -704,6 +704,7 @@ void FC_Task(void *argument)
 
         if (FC_Mission_Active(&mission)) {
             fc_position_setpoint_t mission_sp;
+            mission_config.load_ratio = hover.hover / hover.hover0;
             if (FC_Mission_Update(&mission_config, &mission, &estimator_state, dt, &mission_sp)) {
                 position_setpoint = mission_sp;
                 position_mode = true;
@@ -828,7 +829,7 @@ void FC_Task(void *argument)
             bool ok = FC_Attitude_Update(&attitude_config, &estimator_state, attitude_sp,
                                          yaw_rate_sp, rate_sp) &&
                 FC_RateControl_Update(&rate_config, rate_sp, estimator_state.gyro_rad_s, dt,
-                                      landed || FC_Adapt_ReplacesIntegrator(&adapt), torque_pid);
+                                      landed || FC_Adapt_TakeIntegrator(&adapt, rate_config.rate_int), torque_pid);
             /* STAB / RECOVER fly on the plain PID with the guard's own gains */
             FC_Adapt_Update(&adapt, torque_pid, estimator_state.gyro_rad_s, u_applied,
                             hover.hover / hover.hover0, dt, adapt_air && normal_flight, torque_axis);

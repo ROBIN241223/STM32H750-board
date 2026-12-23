@@ -74,8 +74,9 @@ void FC_Adapt_Reset(fc_adapt_t *a);     /* on the ground: forget the last load *
 void FC_Adapt_Update(fc_adapt_t *a, const float torque_pid[3], const float gyro[3],
                      const float u_applied[3], float mass_ratio, float dt,
                      bool in_air, float torque[3]);
-/* DOB and INDI hold the steady torque: the PID integrator must be frozen */
-bool FC_Adapt_ReplacesIntegrator(const fc_adapt_t *a);
+/* DOB and INDI hold the steady torque. True: freeze the PID integrator; what it had
+ * learnt moves to the observer here, frozen it would be a rate error for the PID. */
+bool FC_Adapt_TakeIntegrator(fc_adapt_t *a, float rate_int[3]);
 
 /* Battery sag: thrust at a given command goes with V^2. Returns the factor for
  * thrust and torque commands; 1 when off (v_nom <= 0) or the reading is not a

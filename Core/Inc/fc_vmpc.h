@@ -23,6 +23,8 @@ typedef struct {
     float step;                     /* 1 / largest eigenvalue bound */
     float u[2][FC_VMPC_N];          /* warm start */
     float a[2];                     /* model acceleration */
+    float a_ref[2];                 /* last reference acceleration ... */
+    float j_ref[2];                 /* ... and its slope: tilt ahead of the lag */
     uint32_t init;
 } fc_vmpc_t;
 
@@ -31,9 +33,10 @@ extern "C" {
 #endif
 
 void FC_Vmpc_Init(fc_vmpc_t *m, float kp, float tau);
-/* e = p - p_ref, ed = v - v_ref, a_ref: north/east. acc: acceleration command. */
+/* e = p - p_ref, ed = v - v_ref, a_ref: north/east. acc: acceleration command.
+ * bias: added to acc by the caller (integrator); |acc + bias| <= acc_max. */
 void FC_Vmpc_Update(fc_vmpc_t *m, const float e[2], const float ed[2], const float a_ref[2],
-                    float acc_max, float dt, float acc[2]);
+                    const float bias[2], float acc_max, float dt, float acc[2]);
 
 #ifdef __cplusplus
 }

@@ -1793,7 +1793,7 @@ static void test_mission_loiter(void)
 
     /* spiral entry: radius grows smoothly from 0 toward 8 during the ramp */
     float r_first = 0.0f;
-    for (int k = 0; k < (int)(cfg.loiter_ramp_s / dt); k++) {
+    for (int k = 0; (k == 0) || (k < (int)(m.loiter_ramp / dt)); k++) {
         assert(FC_Mission_Update(&cfg, &m, &st, dt, &sp));
         const float r = sqrtf(sp.position_ned[0] * sp.position_ned[0] +
                               sp.position_ned[1] * sp.position_ned[1]);
@@ -3316,6 +3316,137 @@ static void fly_detour_corner(float p3, float *v_min_out, float *closest_out, fl
     *blended_out = blended;
 }
 
+/* fly a route of detour corners; the largest sideways acceleration the reference
+ * asks for in a curve (speed x turn rate) and its largest speed in a curve */
+static float corner_lateral_acc(const float (*pts)[2], int n, float p3, float load, float *v_max)
+{
+    fc_mission_config_t cfg;
+    fc_mission_t m;
+    fc_estimator_state_t st;
+    fc_position_setpoint_t sp;
+    const float dt = 0.002f;
+    float a_max = 0.0f, last_h = 0.0f;
+    bool was = false;
+    FC_Mission_ConfigDefault(&cfg);
+    cfg.cruise_speed = 6.0f;
+    cfg.load_ratio = load;
+    memset(&st, 0, sizeof(st));
+    st.pos_valid = 1U;
+    st.pos_ned[2] = -5.0f;
+    FC_Mission_Init(&m);
+    for (int i = 0; i < n; i++) {
+        assert(FC_Mission_Append(&m, FC_MISSION_NAV_WAYPOINT, 0, 0, p3, NAN, pts[i][0], pts[i][1], 5.0f));
+        if (i < (n - 1)) { m.items[i].flags = FC_MISSION_ITEM_DETOUR; }
+    }
+    assert(FC_Mission_Start(&m, &st));
+    *v_max = 0.0f;
+    for (int k = 0; FC_Mission_Active(&m) && (k < 2000); k++) {
+        const float x = m.ref_x, y = m.ref_y;
+        for (int j = 0; (j < 25) && FC_Mission_Active(&m); j++) {   /* 50 ms: one 5 mm step is float noise */
+            assert(FC_Mission_Update(&cfg, &m, &st, dt, &sp));
+            for (int i = 0; i < 3; i++) { st.pos_ned[i] = sp.position_ned[i]; }
+        }
+        const float dx = m.ref_x - x, dy = m.ref_y - y;
+        const float h = atan2f(dy, dx);
+        const bool in = (m.blending != 0U) && (m.blend_t > 0.1f) && (m.blend_t < 0.98f) && (hypotf(dx, dy) > 1e-4f);
+        if (in && was) {
+            a_max = fmaxf(a_max, m.ref_v * fabsf(remainderf(h - last_h, 6.2831853f)) / (25.0f * dt));
+            *v_max = fmaxf(*v_max, m.ref_v);
+        }
+        was = in;
+        last_h = h;
+    }
+    assert(!FC_Mission_Active(&m));
+    return a_max;
+}
+
+/* Gazebo regression: speeding up onto the circle and turning together asked for more
+ * than the 3 m/s2 the position loop allows: carried 1.6 m wide */
+static float circle_peak_acc(float radius, float centre_n, float load)
+{
+    fc_mission_config_t cfg;
+    fc_mission_t m;
+    fc_estimator_state_t st;
+    fc_position_setpoint_t sp;
+    const float dt = 0.002f;
+    float peak = 0.0f, last[2] = { 0 };
+    bool was = false;
+    FC_Mission_ConfigDefault(&cfg);
+    cfg.load_ratio = load;
+    memset(&st, 0, sizeof(st));
+    st.pos_valid = 1U;
+    st.pos_ned[2] = -5.0f;
+    FC_Mission_Init(&m);
+    assert(FC_Mission_Append(&m, FC_MISSION_NAV_LOITER_TURNS, 1, 0, radius, NAN, centre_n, 0.0f, 5.0f));
+    assert(FC_Mission_Start(&m, &st));
+    for (int k = 0; FC_Mission_Active(&m) && (k < 60000); k++) {
+        assert(FC_Mission_Update(&cfg, &m, &st, dt, &sp));
+        for (int i = 0; i < 3; i++) { st.pos_ned[i] = sp.position_ned[i]; }
+        const bool on = FC_Mission_Active(&m) && (m.loiter_stage >= 2U);
+        if (on && was) { peak = fmaxf(peak, hypotf(sp.velocity_ned[0] - last[0], sp.velocity_ned[1] - last[1]) / dt); }
+        was = on;
+        last[0] = sp.velocity_ned[0];
+        last[1] = sp.velocity_ned[1];
+    }
+    assert(!FC_Mission_Active(&m));
+    return peak;
+}
+
+static void test_mission_circle_acceleration(void)
+{
+    const float r8 = circle_peak_acc(8.0f, 20.0f, 1.0f), r15 = circle_peak_acc(15.0f, 30.0f, 1.0f);
+    const float in = circle_peak_acc(8.0f, 0.0f, 1.0f), load = circle_peak_acc(8.0f, 20.0f, 1.5f);
+    printf("test_mission_circle_acceleration: peak r8 %.2f, r15 %.2f, from the centre %.2f, load x1.5 %.2f m/s2\n", r8, r15, in, load);
+    assert(r8 < 2.2f && r15 < 2.6f && in < 2.6f && load < 1.8f);
+}
+
+/* Gazebo regression: a gentle bend 3 m before the stop was left at 5 m/s, and the
+ * setpoint itself ran 3-4 m past the stop */
+static void test_mission_bend_right_before_a_stop(void)
+{
+    fc_mission_config_t cfg;
+    fc_mission_t m;
+    fc_estimator_state_t st;
+    fc_position_setpoint_t sp;
+    float past = -99.0f;
+    FC_Mission_ConfigDefault(&cfg);
+    memset(&st, 0, sizeof(st));
+    st.pos_valid = 1U;
+    st.pos_ned[2] = -5.0f;
+    FC_Mission_Init(&m);
+    assert(FC_Mission_Append(&m, FC_MISSION_NAV_WAYPOINT, 0, 0, 3.0f, NAN, 27.1f, 0.0f, 5.0f));
+    assert(FC_Mission_Append(&m, FC_MISSION_NAV_WAYPOINT, 0, 0, 0, NAN, 30.0f, 0.5f, 5.0f));
+    m.items[0].flags = FC_MISSION_ITEM_DETOUR;
+    assert(FC_Mission_Start(&m, &st));
+    for (int k = 0; FC_Mission_Active(&m) && (k < 20000); k++) {
+        assert(FC_Mission_Update(&cfg, &m, &st, 0.002f, &sp));
+        for (int i = 0; i < 3; i++) { st.pos_ned[i] = sp.position_ned[i]; }
+        past = fmaxf(past, sp.position_ned[0] - 30.0f);
+    }
+    printf("test_mission_bend_right_before_a_stop: setpoint %.2f m past the stop\n", past);
+    assert(!FC_Mission_Active(&m) && (past < 0.3f));
+}
+
+static void test_mission_corner_speed_limits(void)
+{
+    const float deg90[][2] = { { 20, 0 }, { 20, 20 } };
+    const float deg120[][2] = { { 20, 0 }, { 10, 17.3f } };
+    const float near[][2] = { { 1.0f, 0 }, { 1.0f, 20 } };                 /* starts inside the rounding */
+    const float chain[][2] = { { 20, 0 }, { 23.5f, 1.5f }, { 20, 6 }, { 0, 6 } }; /* gentle bend, sharp one right behind */
+    float v90, v, vl;
+    const float a90 = corner_lateral_acc(deg90, 2, 3.0f, 1.0f, &v90);
+    const float a120 = corner_lateral_acc(deg120, 2, 3.0f, 1.0f, &v);
+    const float an = corner_lateral_acc(near, 2, 3.0f, 1.0f, &v);
+    const float ac = corner_lateral_acc(chain, 4, 0.0f, 1.0f, &v);
+    const float al = corner_lateral_acc(deg90, 2, 3.0f, 1.5f, &vl);
+    printf("test_mission_corner_speed_limits: sideways 90deg %.2f, 120deg %.2f, short entry %.2f, "
+           "chain %.2f, load x1.5 %.2f m/s2 (v %.2f -> %.2f)\n", a90, a120, an, ac, al, v90, vl);
+    const float lim = 2.5f * 1.08f;         /* float positions: a few % of noise */
+    assert(a90 < lim && a120 < lim && an < lim && ac < lim);
+    assert(al < lim / 1.5f && vl < v90);
+    assert(a90 > 2.0f);                     /* and not slower than needed */
+}
+
 static void test_mission_detour_corner_rounding(void)
 {
     float v_min_corner, closest, t;
@@ -3461,6 +3592,9 @@ int main(void)
     test_planner_escape_keeps_clear();
     test_planner_no_shortcut_through_wall();
     test_mission_detour_corner_rounding();
+    test_mission_corner_speed_limits();
+    test_mission_bend_right_before_a_stop();
+    test_mission_circle_acceleration();
     test_mission_detour_corner_uses_clearance();
     test_mission_corner_resumes_after_hold();
     test_mission_replan_jerk_bounded();

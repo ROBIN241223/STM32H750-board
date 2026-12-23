@@ -44,6 +44,7 @@ void FC_Mission_ConfigDefault(fc_mission_config_t *config)
     config->land_alt = 0.05f;
     config->cruise_speed = 5.0f;   /* PX4 MPC_XY_CRUISE default */
     config->acc_xy = 1.5f;
+    config->load_ratio = 1.0f;
 }
 
 void FC_Mission_Init(fc_mission_t *mission)
@@ -214,8 +215,8 @@ static void advance(fc_mission_t *mission)
  * not stopped at: FC_MISSION_BLEND_M before the corner the reference leaves
  * the straight leg and follows a quadratic Bezier curve
  *   B(t) = (1-t)^2 P0 + 2(1-t)t C + t^2 P2,  P0 / P2 = C -/+ b along the legs,
- * at v = min(cruise, sqrt(acc_xy * R)), R = b / tan(turn / 2) the radius of
- * the matching circular fillet, and carries that speed into the next leg.
+ * at v = min(cruise, sqrt(a R), what the next corners and stops can be braked
+ * for), R the tightest radius of the curve, and carries it into the next leg.
  * Sharp turns (> 150 deg) and every other item still stop on the point. */
 #define FC_MISSION_BLEND_M        1.5f
 #define FC_MISSION_BLEND_MAX_TURN 2.6f   /* rad, ~150 deg */
@@ -223,11 +224,33 @@ static void advance(fc_mission_t *mission)
 #define FC_MISSION_BLEND_MIN_V    0.3f   /* m/s, slowest corner speed */
 #define FC_MISSION_CORNER_ACC     2.5f   /* m/s^2 sideways in a corner (smooth_xy allows acc_xy + 1) */
 
+#define FC_MISSION_CORNER_AHEAD   3U     /* corners looked ahead; the last one counts as a stop */
+
 typedef struct {
     float p0[2];
     float p2[2];
     float v;
 } corner_t;
+
+static float load_ratio(const fc_mission_config_t *config)
+{
+    return (config->load_ratio > 1.0f) ? fminf(config->load_ratio, 2.0f) : 1.0f;
+}
+
+/* v = sqrt(a / kappa) at the tightest point of the Bezier with legs a (P0 to the
+ * corner) and b (corner to P2). B' x B'' = 4 (a x b) is constant, so that point is
+ * where |B'| = 2 |(1-t) a + t b| is smallest: kappa = |a x b| / (2 q^3) */
+static float curve_speed(const fc_mission_config_t *config, float ax, float ay, float bx, float by)
+{
+    const float dx = bx - ax;
+    const float dy = by - ay;
+    const float dd = dx * dx + dy * dy;
+    const float t = (dd > 1e-6f) ? fmaxf(0.0f, fminf(1.0f, -(ax * dx + ay * dy) / dd)) : 0.0f;
+    const float q = hypotf(ax + t * dx, ay + t * dy);
+    const float cross = fabsf(ax * by - ay * bx);
+    const float acc = fmaxf(config->acc_xy, FC_MISSION_CORNER_ACC / load_ratio(config));
+    return sqrtf(2.0f * acc * q * q * q / fmaxf(cross, 1e-3f));
+}
 
 /* speed limit of a leg: cruise, the slow speed on MPC passage legs, and the
  * avoidance's cap near obstacles */
@@ -244,15 +267,20 @@ static float item_speed(const fc_mission_config_t *config, const fc_mission_t *m
     return v;
 }
 
-static bool corner_geom(const fc_mission_config_t *config, const fc_mission_t *mission, corner_t *cg)
+static float speed_ahead(const fc_mission_config_t *config, const fc_mission_t *mission,
+                         uint32_t index, float sx, float sy, uint32_t ahead);
+
+/* the rounding of item `index` when its leg is flown from (sx, sy) */
+static bool corner_geom(const fc_mission_config_t *config, const fc_mission_t *mission,
+                        uint32_t index, float sx, float sy, uint32_t ahead, corner_t *cg)
 {
-    const fc_mission_item_t *it = &mission->items[mission->index];
+    const fc_mission_item_t *it = &mission->items[index];
     if ((it->cmd != FC_MISSION_NAV_WAYPOINT) || ((it->flags & FC_MISSION_ITEM_DETOUR) == 0U) ||
         ((it->flags & FC_MISSION_ITEM_PAUSE_AFTER) != 0U) || (it->p1 > 0.0f) ||
-        ((mission->index + 1U) >= mission->count)) {
+        ((index + 1U) >= mission->count)) {
         return false;
     }
-    const fc_mission_item_t *nx = &mission->items[mission->index + 1U];
+    const fc_mission_item_t *nx = &mission->items[index + 1U];
     float nxx;
     float nxy;
     if (nx->cmd == FC_MISSION_NAV_RETURN_TO_LAUNCH) {
@@ -264,8 +292,8 @@ static bool corner_geom(const fc_mission_config_t *config, const fc_mission_t *m
     } else {
         return false;
     }
-    const float ax = it->x - mission->ref_x;
-    const float ay = it->y - mission->ref_y;
+    const float ax = it->x - sx;
+    const float ay = it->y - sy;
     const float bx = nxx - it->x;
     const float by = nxy - it->y;
     const float la = sqrtf(ax * ax + ay * ay);
@@ -296,12 +324,25 @@ static bool corner_geom(const fc_mission_config_t *config, const fc_mission_t *m
     cg->p2[0] = it->x + bx / lb * b;
     cg->p2[1] = it->y + by / lb * b;
     cg->v = fminf(item_speed(config, mission, it), item_speed(config, mission, nx));
-    if (turn > 1e-3f) {
-        const float r = b / tanf(0.5f * turn);
-        cg->v = fminf(cg->v, sqrtf(fmaxf(config->acc_xy, FC_MISSION_CORNER_ACC) * r));
-    }
+    cg->v = fminf(cg->v, curve_speed(config, it->x - cg->p0[0], it->y - cg->p0[1],
+                                     cg->p2[0] - it->x, cg->p2[1] - it->y));
+    cg->v = fminf(cg->v, speed_ahead(config, mission, index + 1U, cg->p2[0], cg->p2[1], ahead));
     if (cg->v < FC_MISSION_BLEND_MIN_V) { cg->v = FC_MISSION_BLEND_MIN_V; }
     return true;
+}
+
+/* fastest speed at (sx, sy), the start of leg `index`, that can still be braked to
+ * what its end allows: v^2 = v_end^2 + 2 a d */
+static float speed_ahead(const fc_mission_config_t *config, const fc_mission_t *mission,
+                         uint32_t index, float sx, float sy, uint32_t ahead)
+{
+    const fc_mission_item_t *it = &mission->items[index];
+    const bool home = (it->cmd == FC_MISSION_NAV_RETURN_TO_LAUNCH);
+    corner_t cg;
+    if ((ahead > 0U) && corner_geom(config, mission, index, sx, sy, ahead - 1U, &cg)) {
+        return sqrtf(cg.v * cg.v + 2.0f * config->acc_xy * hypotf(cg.p0[0] - sx, cg.p0[1] - sy));
+    }
+    return sqrtf(2.0f * config->acc_xy * hypotf((home ? 0.0f : it->x) - sx, (home ? 0.0f : it->y) - sy));
 }
 
 /* One step of the reference along the corner curve. Returns true when the
@@ -323,23 +364,20 @@ static bool blend_step(const fc_mission_config_t *config, fc_mission_t *mission,
         const float ay = cy - mission->blend_p0[1];
         const float bx = mission->blend_p2[0] - cx;
         const float by = mission->blend_p2[1] - cy;
-        const float la = hypotf(ax, ay);
-        const float lb = hypotf(bx, by);
         float v_c = fminf(item_speed(config, mission, it),
                           ((mission->index + 1U) < mission->count)
                               ? item_speed(config, mission, &mission->items[mission->index + 1U])
                               : FC_MISSION_BLEND_MIN_V);
-        if ((la > 1e-3f) && (lb > 1e-3f)) {
-            const float c = fmaxf(-1.0f, fminf(1.0f, (ax * bx + ay * by) / (la * lb)));
-            const float half = 0.5f * acosf(c);
-            if (half > 1e-3f) {
-                v_c = fminf(v_c, sqrtf(fmaxf(config->acc_xy, FC_MISSION_CORNER_ACC) *
-                                       fminf(la, lb) / tanf(half)));
-            }
+        v_c = fminf(v_c, curve_speed(config, ax, ay, bx, by));
+        if ((mission->index + 1U) < mission->count) {
+            v_c = fminf(v_c, speed_ahead(config, mission, mission->index + 1U, mission->blend_p2[0],
+                                         mission->blend_p2[1], FC_MISSION_CORNER_AHEAD));
         }
         v_c = fmaxf(v_c, FC_MISSION_BLEND_MIN_V);
         if (mission->ref_v < v_c) {
             mission->ref_v = fminf(mission->ref_v + config->acc_xy * dt, v_c);
+        } else {
+            mission->ref_v = fmaxf(mission->ref_v - 2.0f * config->acc_xy * dt, v_c);
         }
     }
     float t = mission->blend_t;
@@ -521,13 +559,6 @@ static bool update_raw(const fc_mission_config_t *config, fc_mission_t *mission,
     if (loiter_leg) {
         /* PX4 convention: positive radius = clockwise seen from above (NED). */
         const float dir = (it->p3 < 0.0f) ? -1.0f : 1.0f;
-        float om = config->loiter_omega;
-        if ((radius > 0.1f) && (config->cruise_speed > 0.1f) &&
-            ((radius * om) > config->cruise_speed)) {
-            om = config->cruise_speed / radius;   /* keep the circle at cruise speed */
-        }
-        const float ramp = config->loiter_ramp_s;
-
         if (mission->loiter_stage == FC_MISSION_LOITER_INIT) {
             const float d_c = sqrtf((px - cx) * (px - cx) + (py - cy) * (py - cy));
             mission->loiter_dir = dir;
@@ -538,7 +569,23 @@ static bool update_raw(const fc_mission_config_t *config, fc_mission_t *mission,
             mission->loiter_stage = (d_c < 0.5f * radius) ? FC_MISSION_LOITER_SPIRAL
                                                           : FC_MISSION_LOITER_APPROACH;
             if (radius < 0.1f) { mission->loiter_stage = FC_MISSION_LOITER_APPROACH; }
+            float w = config->loiter_omega;
+            if (radius > 0.1f) {
+                const float acc = fmaxf(config->acc_xy, FC_MISSION_CORNER_ACC / load_ratio(config));
+                w = fminf(w, sqrtf(acc / radius));              /* v^2 / R */
+                if ((config->cruise_speed > 0.1f) && ((radius * w) > config->cruise_speed)) {
+                    w = config->cruise_speed / radius;          /* keep the circle at cruise speed */
+                }
+            }
+            mission->loiter_om = w;
+            /* the smoothstep peaks at 1.875 v / ramp: keep that at acc_xy. The spiral
+             * also moves outwards while it turns, twice the time for that */
+            const float up = 1.875f * radius * w / fmaxf(config->acc_xy, 0.05f);
+            mission->loiter_ramp = fmaxf(config->loiter_ramp_s,
+                (mission->loiter_stage == FC_MISSION_LOITER_SPIRAL) ? (2.0f * up) : up);
         }
+        const float om = mission->loiter_om;
+        const float ramp = mission->loiter_ramp;
 
         if (mission->loiter_stage == FC_MISSION_LOITER_APPROACH) {
             const float ex = cx + radius * cosf(mission->phi0);
@@ -660,7 +707,8 @@ static bool update_raw(const fc_mission_config_t *config, fc_mission_t *mission,
             corner_done = blend_step(config, mission, px, py, dt, &vx, &vy);
             corner_leg = true;
             rem = 0.0f;
-        } else if (corner_geom(config, mission, &cg)) {
+        } else if (corner_geom(config, mission, mission->index, mission->ref_x, mission->ref_y,
+                               FC_MISSION_CORNER_AHEAD, &cg)) {
             corner_leg = true;
             rem = move_ref(config, mission, cg.p0[0], cg.p0[1], px, py, dt, cg.v, &vx, &vy);
             if (rem < 1e-3f) {
@@ -891,6 +939,10 @@ static void smooth_xy(const fc_mission_config_t *config, fc_mission_t *mission,
 bool FC_Mission_Update(const fc_mission_config_t *config, fc_mission_t *mission,
                        const fc_estimator_state_t *state, float dt, fc_position_setpoint_t *sp)
 {
+    /* a heavy vehicle answers its tilt commands slower: plan gentler */
+    fc_mission_config_t planned = *config;
+    planned.acc_xy /= load_ratio(config);
+    config = &planned;
     if (!update_raw(config, mission, state, dt, sp)) {
         return false;
     }

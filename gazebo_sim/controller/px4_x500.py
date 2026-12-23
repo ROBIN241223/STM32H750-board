@@ -250,7 +250,8 @@ class Vmpc(ctypes.Structure):
     _fields_ = [
         ('kp', ctypes.c_float), ('tau', ctypes.c_float),
         ('h', ctypes.c_float * 225), ('s', ctypes.c_float * 15), ('step', ctypes.c_float),
-        ('u', ctypes.c_float * 30), ('a', ctypes.c_float * 2), ('init', ctypes.c_uint32),
+        ('u', ctypes.c_float * 30), ('a', ctypes.c_float * 2),
+        ('a_ref', ctypes.c_float * 2), ('j_ref', ctypes.c_float * 2), ('init', ctypes.c_uint32),
     ]
 
 # fc_adapt_t (fc_adapt.h): DOB / INDI / RLS / gain schedule / coriolis
@@ -469,6 +470,7 @@ class MissionConfig(ctypes.Structure):
         ('land_alt', ctypes.c_float),
         ('cruise_speed', ctypes.c_float),
         ('acc_xy', ctypes.c_float),
+        ('load_ratio', ctypes.c_float),
     ]
 
 
@@ -499,6 +501,7 @@ class Mission(ctypes.Structure):
         ('ref_x', ctypes.c_float), ('ref_y', ctypes.c_float), ('ref_v', ctypes.c_float),
         ('loiter_stage', ctypes.c_uint32), ('loiter_dir', ctypes.c_float),
         ('loiter_phase', ctypes.c_float), ('loiter_t', ctypes.c_float),
+        ('loiter_om', ctypes.c_float), ('loiter_ramp', ctypes.c_float),
         ('paused', ctypes.c_uint32), ('revision', ctypes.c_uint32),
         ('leg_start_x', ctypes.c_float), ('leg_start_y', ctypes.c_float),
         ('blending', ctypes.c_uint32), ('blend_t', ctypes.c_float),
@@ -767,8 +770,8 @@ _lib.FC_Adapt_ConfigDefault.restype = None
 _lib.FC_Adapt_Update.argtypes = [ctypes.POINTER(Adapt)] + [ctypes.POINTER(ctypes.c_float)] * 3 + \
     [ctypes.c_float, ctypes.c_float, ctypes.c_bool, ctypes.POINTER(ctypes.c_float)]
 _lib.FC_Adapt_Update.restype = None
-_lib.FC_Adapt_ReplacesIntegrator.argtypes = [ctypes.POINTER(Adapt)]
-_lib.FC_Adapt_ReplacesIntegrator.restype = ctypes.c_bool
+_lib.FC_Adapt_TakeIntegrator.argtypes = [ctypes.POINTER(Adapt), ctypes.POINTER(ctypes.c_float)]
+_lib.FC_Adapt_TakeIntegrator.restype = ctypes.c_bool
 _lib.FC_Battery_Scale.argtypes = [ctypes.POINTER(ctypes.c_float)] + [ctypes.c_float] * 3
 _lib.FC_Battery_Scale.restype = ctypes.c_float
 adapt = Adapt()
@@ -876,6 +879,7 @@ def on_pose(msg):
             if st['t_pose'] is None or t != st['t_pose']:
                 st['t_pose'] = t
                 st['pose_wall'] = time.monotonic()
+                st['clk'] = (t, st['pose_wall'])     # one object: read whole by sim_now()
                 st['x'] = p.position.x
                 st['y'] = p.position.y
                 st['z'] = p.position.z
@@ -883,6 +887,24 @@ def on_pose(msg):
                 p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w)
             st['has_q'] = True
             return
+
+
+_clk = {'last': 0.0, 'off': 0.0}
+
+
+def sim_now():
+    """Gazebo time for the control loop, carried on by the PC clock between poses.
+
+    On a busy PC the simulation runs slower than the PC clock; control computed on
+    PC time then brakes late (flights hit the pole at 0.85x). Never goes back."""
+    if 'clk' in st:
+        t_sim, wall = st['clk']
+        t = t_sim + min(time.monotonic() - wall, 0.02) + _clk['off']
+        if t < _clk['last'] - 1.0:                   # the world was reset
+            _clk['off'] += _clk['last'] - t
+            t = _clk['last']
+        _clk['last'] = max(_clk['last'] + 5.0e-4, t)   # the estimator needs dt > 0.2 ms
+    return _clk['last']
 
 
 GYRO_LPF = float(os.environ.get('GZ_GYRO_LPF', '0.3'))  # EMA alpha for sim gyro noise
@@ -1191,7 +1213,7 @@ def main():
     mass_reported = False
     touch_t = None          # touchdown time: throttle ramps down, motors stop LAND_HOLD_S later
     touch_thr = None
-    t_start = time.time()
+    t_start = sim_now()
     last_print = 0.0
     fade = 1.0
     launched = False
@@ -1266,14 +1288,14 @@ def main():
 
     try:
         while True:
-            now = time.time()
+            now = sim_now()
             z = st['z']
             if z is None or not st['has_q']:
                 time.sleep(0.02)
                 continue
 
             # --- feed C estimator with real IMU (gyro + accel + mag) -----------
-            sample.timestamp_us = int(time.monotonic() * 1.0e6)
+            sample.timestamp_us = int(now * 1.0e6)
             sample.sequence += 1
             sample.gyro_rad_s[0] = st['gx']
             sample.gyro_rad_s[1] = st['gy']
@@ -1780,6 +1802,7 @@ def main():
             # The firmware plans the whole flight (climb profile, loiter spiral with
             # analytic velocity/accel feed-forward, RTL, descent) and streams a
             # vehicle_trajectory_setpoint; Python simply tracks it.
+            msn_cfg.load_ratio = pos_cfg.hover_thrust / HOVER0
             ok_m = _lib.FC_Mission_Update(ctypes.byref(msn_cfg), ctypes.byref(mission),
                                           ctypes.byref(state), ctypes.c_float(dt), ctypes.byref(sp))
             if not ok_m or not mission_started:
@@ -1878,7 +1901,7 @@ def main():
             # rate loop: feed C rate counters with actual body rates (gyro)
             if not _lib.FC_RateControl_Update(ctypes.byref(rate_cfg), rate_sp, state.gyro_rad_s,
                                               ctypes.c_float(dt),
-                                              ctypes.c_bool(_lib.FC_Adapt_ReplacesIntegrator(ctypes.byref(adapt))),
+                                              ctypes.c_bool(_lib.FC_Adapt_TakeIntegrator(ctypes.byref(adapt), rate_cfg.rate_int)),
                                               torque_axis):
                 print('! rate update invalid, disarming', flush=True)
                 publish(0.0, 0.0, 0.0, 0.0)

@@ -6,7 +6,8 @@
 
 #define W_U     0.01f   /* (u - a_ref)^2 */
 #define W_DU    0.05f   /* (u_k - u_{k-1})^2, u_{-1} = the present acceleration */
-#define ITER    15      /* per call; warm-started, so it keeps converging between calls */
+#define JERK_MAX 8.0f   /* m/s^3, the mission smoother's cap */
+#define ITER    5       /* per call; warm-started at 500 Hz: 15 flew the same and cost 3x the time */
 
 /* one step of the relative model: x = [e, ed, a - a_ref] */
 static float model_step(const fc_vmpc_t *m, float x[3], float w)
@@ -53,49 +54,72 @@ void FC_Vmpc_Init(fc_vmpc_t *m, float kp, float tau)
 }
 
 void FC_Vmpc_Update(fc_vmpc_t *m, const float e[2], const float ed[2], const float a_ref[2],
-                    float acc_max, float dt, float acc[2])
+                    const float bias[2], float acc_max, float dt, float acc[2])
 {
-    if ((m == NULL) || (e == NULL) || (ed == NULL) || (a_ref == NULL) || (acc == NULL) || (m->init == 0U)) {
+    if ((m == NULL) || (e == NULL) || (ed == NULL) || (a_ref == NULL) || (bias == NULL) || (acc == NULL) || (m->init == 0U)) {
         return;
     }
+    /* w = u - u_ref, warm start in u so that it survives a moving reference */
+    float u_ref[2];
     for (int ax = 0; ax < 2; ax++) {
-        /* w = u - a_ref, warm start in u so that it survives a moving reference */
-        float w[FC_VMPC_N], y[FC_VMPC_N], q[FC_VMPC_N], free_y[FC_VMPC_N];
-        const float lo = -acc_max - a_ref[ax];
-        const float hi = acc_max - a_ref[ax];
+        /* a' = (u - a) / tau follows the reference with u = a_ref + tau a_ref'; that lag
+         * carried the vehicle 0.3 m wide in tight turns */
+        const float j = fminf(fmaxf((a_ref[ax] - m->a_ref[ax]) / dt, -JERK_MAX), JERK_MAX);
+        if (isfinite(j)) {
+            m->j_ref[ax] += (1.0f - expf(-dt / 0.02f)) * (j - m->j_ref[ax]);
+        }
+        m->a_ref[ax] = a_ref[ax];
+        u_ref[ax] = a_ref[ax] + m->tau * m->j_ref[ax];
+    }
+    float w[2][FC_VMPC_N], y[2][FC_VMPC_N], q[2][FC_VMPC_N];
+    for (int ax = 0; ax < 2; ax++) {
+        float free_y[FC_VMPC_N];
         float x[3] = { e[ax], ed[ax], m->a[ax] - a_ref[ax] };
         const float w_prev = x[2];
         for (int k = 0; k < FC_VMPC_N; k++) {
             free_y[k] = model_step(m, x, 0.0f);
         }
         for (int i = 0; i < FC_VMPC_N; i++) {
-            q[i] = (i == 0) ? -W_DU * w_prev : 0.0f;
+            q[ax][i] = (i == 0) ? -W_DU * w_prev : 0.0f;
             for (int k = i; k < FC_VMPC_N; k++) {
-                q[i] += m->s[k - i] * free_y[k];
+                q[ax][i] += m->s[k - i] * free_y[k];
             }
-            w[i] = y[i] = fminf(fmaxf(m->u[ax][i] - a_ref[ax], lo), hi);
+            w[ax][i] = y[ax][i] = m->u[ax][i] - u_ref[ax];
         }
-        /* accelerated projected gradient on 1/2 w'Hw + q'w, lo <= w <= hi */
-        float t = 1.0f;
-        for (int it = 0; it < ITER; it++) {
-            const float t2 = 0.5f * (1.0f + sqrtf(1.0f + 4.0f * t * t));
-            const float beta = (t - 1.0f) / t2;
-            float next[FC_VMPC_N];
+    }
+    /* accelerated projected gradient on 1/2 w'Hw + q'w with |u + bias| <= acc_max: the limit is on
+     * the horizontal vector, a box per axis promised 41 % more braking than there is */
+    float t = 1.0f;
+    for (int it = 0; it < ITER; it++) {
+        const float t2 = 0.5f * (1.0f + sqrtf(1.0f + 4.0f * t * t));
+        const float beta = (t - 1.0f) / t2;
+        float next[2][FC_VMPC_N];
+        for (int ax = 0; ax < 2; ax++) {
             for (int i = 0; i < FC_VMPC_N; i++) {
-                float g = q[i];
+                float g = q[ax][i];
                 for (int j = 0; j < FC_VMPC_N; j++) {
-                    g += m->h[i][j] * y[j];
+                    g += m->h[i][j] * y[ax][j];
                 }
-                next[i] = fminf(fmaxf(y[i] - m->step * g, lo), hi);
+                next[ax][i] = y[ax][i] - m->step * g;
             }
-            for (int i = 0; i < FC_VMPC_N; i++) {
-                y[i] = next[i] + beta * (next[i] - w[i]);
-                w[i] = next[i];
-            }
-            t = t2;
         }
         for (int i = 0; i < FC_VMPC_N; i++) {
-            m->u[ax][i] = w[i] + a_ref[ax];
+            const float u0 = next[0][i] + u_ref[0] + bias[0];
+            const float u1 = next[1][i] + u_ref[1] + bias[1];
+            const float n = sqrtf(u0 * u0 + u1 * u1);
+            const float k = (n > acc_max) ? (acc_max / n) : 1.0f;
+            next[0][i] = k * u0 - bias[0] - u_ref[0];
+            next[1][i] = k * u1 - bias[1] - u_ref[1];
+            for (int ax = 0; ax < 2; ax++) {
+                y[ax][i] = next[ax][i] + beta * (next[ax][i] - w[ax][i]);
+                w[ax][i] = next[ax][i];
+            }
+        }
+        t = t2;
+    }
+    for (int ax = 0; ax < 2; ax++) {
+        for (int i = 0; i < FC_VMPC_N; i++) {
+            m->u[ax][i] = w[ax][i] + u_ref[ax];
         }
         acc[ax] = m->u[ax][0];
         if (!isfinite(acc[ax])) {
