@@ -3183,6 +3183,38 @@ static void test_planner_rolling_map_stops_beyond_40m(void)
     printf("test_planner_rolling_map_stops_beyond_40m: map follows the vehicle, stopped %.2f m before the face at N 42 m OK\n", min_d);
 }
 
+/* the 3 m gap between two walls that Gazebo flight cylinder3 cut to 0.61 m: only
+ * the narrow margin gets through, and dropping route points must not move the
+ * route from the clearance the elastic band gave it onto the wall end */
+static void test_planner_gap_route_keeps_clearance(void)
+{
+    static const float start[4][3] = { { 19.8f, -12.8f, 3.1f }, { 17.4f, -12.0f, 3.1f },
+                                       { 11.6f, -9.4f, -0.8f }, { 10.3f, -7.7f, -0.7f } };
+    float worst = 99.0f;
+    for (int q = 0; q < 4; q++) {
+        FC_Planner_Init(0.0f, 0.0f, 1.5f);
+        for (float n = 0.25f; n < 31.0f; n += 0.5f) {
+            if ((n < 13.0f) || (n > 16.0f)) { mark_cell(n, -13.75f); }
+        }
+        FC_Planner_SetInflation(FC_AVOID_NARROW_INFLATE_M);
+        float pts[2 * FC_PLANNER_MAX_PTS];
+        const int np = FC_Planner_Plan(start[q][0], start[q][1], start[q][2], 22.3f, -20.2f, pts, FC_PLANNER_MAX_PTS);
+        assert(np >= 1);
+        float n0 = start[q][0];
+        float e0 = start[q][1];
+        for (int k = 0; k < np; k++) {
+            for (int i = 0; i <= 50; i++) {
+                const float t = (float)i / 50.0f;
+                worst = fminf(worst, FC_Planner_Distance(n0 + t * (pts[2 * k] - n0), e0 + t * (pts[2 * k + 1] - e0), NULL, NULL));
+            }
+            n0 = pts[2 * k];
+            e0 = pts[2 * k + 1];
+        }
+    }
+    printf("test_planner_gap_route_keeps_clearance: closest %.2f m to a mapped cell\n", worst);
+    assert(worst >= FC_AVOID_STOP_M);
+}
+
 /* Collision prevention: the setpoint is 10 m beyond a wall (as after a guard
  * recovery, when the vehicle rushed back at 7-10 m/s). The position controller
  * would command up to 12 m/s; FC_Avoid_Constrain limits the speed along the
@@ -3818,6 +3850,7 @@ int main(void)
     test_mission_replan_jerk_bounded();
     test_avoid_mpc_through_gap();
     test_avoid_through_3m_door();
+    test_planner_gap_route_keeps_clearance();
     test_avoid_constrain_stops_before_wall();
     test_avoid_constrain_slides_along_wall();
     test_hover_estimator_removes_sag();

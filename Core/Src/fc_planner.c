@@ -675,6 +675,7 @@ float FC_Planner_GoalCost(float n, float e)
 #define HA_W_SPOT    1.5f    /* one 45 deg turn on the spot */
 #define HA_GOAL_TOL  0.75f
 #define HA_SIMPLIFY  0.6f    /* max deviation of the output polyline from the path (m); chords stay out of the margin (los_free), and fewer, longer legs are rounded faster */
+#define HA_CHORD_CLEAR_M 1.5f /* the nominal margin: more room than this is not worth extra waypoints */
 #define HA_PATH_MAX  512     /* points of the raw path (1 m apart) */
 #define PI_F         3.14159265f
 
@@ -891,9 +892,31 @@ static int elastic_band(int np)
     return np;
 }
 
+/* the chord a -> m is nowhere closer to an obstacle than the path points a..m */
+static bool chord_clear(int a, int m)
+{
+    float lim = HA_CHORD_CLEAR_M;
+    for (int q = a; q <= m; q++) {
+        lim = fminf(lim, FC_Planner_Distance(path_n[q], path_e[q], NULL, NULL));
+    }
+    const float dn = path_n[m] - path_n[a];
+    const float de = path_e[m] - path_e[a];
+    const int steps = (int)(sqrtf(dn * dn + de * de) / HA_SAMPLE_M) + 1;
+    for (int k = 1; k < steps; k++) {
+        const float t = (float)k / (float)steps;
+        if (FC_Planner_Distance(path_n[a] + t * dn, path_e[a] + t * de, NULL, NULL) < (lim - 0.05f)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /* Reduce the dense path to waypoints: extend each segment while every skipped
- * point stays within `tol` of the chord and the chord is collision free. */
-static int simplify(int np, float tol, float *out_ne, int max_pts)
+ * point stays within `tol` of the chord and the chord is collision free. With
+ * keep_clear a chord also stays as far from the obstacles as the points it
+ * replaces (up to HA_CHORD_CLEAR_M): at the narrow margin "collision free" alone
+ * let it cut the corner the elastic band had rounded, onto the wall end. */
+static int simplify(int np, float tol, bool keep_clear, float *out_ne, int max_pts)
 {
     int out = 0;
     int a = 0;
@@ -908,7 +931,8 @@ static int simplify(int np, float tol, float *out_ne, int max_pts)
                 const float dev = fabsf(((path_n[q] - path_n[a]) * ce - (path_e[q] - path_e[a]) * cn) / len);
                 ok = dev <= tol;
             }
-            if (ok && los_free(path_n[a], path_e[a], path_n[m], path_e[m])) {
+            if (ok && los_free(path_n[a], path_e[a], path_n[m], path_e[m]) &&
+                (!keep_clear || chord_clear(a, m))) {
                 best = m;
                 break;
             }
@@ -941,7 +965,7 @@ static int finish_route(int np, float n1, float e1, float *out_ne, int max_pts)
 
     /* coarser simplification if the waypoint budget is too small */
     for (float tol = HA_SIMPLIFY; tol < 20.0f; tol *= 2.0f) {
-        const int n = simplify(np, tol, out_ne, max_pts);
+        const int n = simplify(np, tol, tol == HA_SIMPLIFY, out_ne, max_pts);
         if (n > 0) {
             out_ne[2 * (n - 1)] = n1;           /* the last point is exactly the goal */
             out_ne[2 * (n - 1) + 1] = e1;
