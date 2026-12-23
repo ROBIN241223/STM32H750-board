@@ -861,7 +861,8 @@ static int resample(int np, float spacing)
 
 static int elastic_band(int np)
 {
-    const float d0 = (float)infl_r * FC_PLANNER_RES_M + 1.0f;   /* clearance wanted */
+    /* clearance wanted; at least 2 m also at the narrow margin: through the middle of a gap, not past its edge */
+    const float d0 = fmaxf((float)infl_r * FC_PLANNER_RES_M + 1.0f, 2.0f);
     np = resample(np, EB_SPACING_M);
     for (int it = 0; it < EB_ITER; it++) {
         for (int k = 1; k < (np - 1); k++) {
@@ -1110,17 +1111,24 @@ static int plan_core(float n0, float e0, float yaw0, float n1, float e1, float *
     if (cell_blocked(gi, gj)) {
         return -1;   /* the goal itself is inside an obstacle */
     }
-    if (los_free(n0, e0, n1, e1)) {
-        out_ne[0] = n1;
-        out_ne[1] = e1;
-        return 1;
-    }
-
     start_n = n0;
     start_e = e0;
     start_escape_m = ((float)infl_r + 1.0f) * FC_PLANNER_RES_M;
     update_dist();
     start_clear_m = dist_at(n0, e0);
+    if (los_free(n0, e0, n1, e1)) {
+        path_n[0] = n0;
+        path_e[0] = e0;
+        path_n[1] = n1;
+        path_e[1] = e1;
+        if ((((float)infl_r * FC_PLANNER_RES_M) < HA_CHORD_CLEAR_M) && !chord_clear(0, 1)) {
+            /* narrow margin: the straight line grazes something, let the band push it off */
+            return finish_route(2, n1, e1, out_ne, max_pts);
+        }
+        out_ne[0] = n1;
+        out_ne[1] = e1;
+        return 1;
+    }
     heuristic_from(gi, gj);
     if (!cell_blocked(si, sj) && (h2d[si * N + sj] == H_INF)) {
         return -1;   /* no grid path at all: Hybrid A* cannot find one either */

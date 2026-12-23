@@ -3184,14 +3184,16 @@ static void test_planner_rolling_map_stops_beyond_40m(void)
 }
 
 /* the 3 m gap between two walls that Gazebo flight cylinder3 cut to 0.61 m: only
- * the narrow margin gets through, and dropping route points must not move the
- * route from the clearance the elastic band gave it onto the wall end */
+ * the narrow margin gets through. The route goes through the middle (1.75 m from
+ * the mapped cells there), not past a wall end - also when the goal is in
+ * straight line of sight (last start). The first start is itself 1 m from a wall. */
 static void test_planner_gap_route_keeps_clearance(void)
 {
-    static const float start[4][3] = { { 19.8f, -12.8f, 3.1f }, { 17.4f, -12.0f, 3.1f },
-                                       { 11.6f, -9.4f, -0.8f }, { 10.3f, -7.7f, -0.7f } };
-    float worst = 99.0f;
-    for (int q = 0; q < 4; q++) {
+    static const float start[5][3] = { { 19.8f, -12.8f, 3.1f }, { 17.4f, -12.0f, 3.1f },
+                                       { 11.6f, -9.4f, -0.8f }, { 10.3f, -7.7f, -0.7f },
+                                       { 8.6f, -9.0f, -0.7f } };
+    for (int q = 0; q < 5; q++) {
+        float worst = 99.0f;
         FC_Planner_Init(0.0f, 0.0f, 1.5f);
         for (float n = 0.25f; n < 31.0f; n += 0.5f) {
             if ((n < 13.0f) || (n > 16.0f)) { mark_cell(n, -13.75f); }
@@ -3210,9 +3212,9 @@ static void test_planner_gap_route_keeps_clearance(void)
             n0 = pts[2 * k];
             e0 = pts[2 * k + 1];
         }
+        printf("test_planner_gap_route_keeps_clearance: start %d, %d points, closest %.2f m to a mapped cell\n", q, np, worst);
+        assert(worst >= ((q == 0) ? 0.9f : 1.2f));
     }
-    printf("test_planner_gap_route_keeps_clearance: closest %.2f m to a mapped cell\n", worst);
-    assert(worst >= FC_AVOID_STOP_M);
 }
 
 /* Collision prevention: the setpoint is 10 m beyond a wall (as after a guard
