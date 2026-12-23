@@ -2,7 +2,7 @@
  * @file ros2_motor.c
  * @brief Motor control - TIM2 4-channel PWM for ESC
  *
- * TIM2 config: 240MHz APB1 clock, Prescaler=59 (->4MHz), Period=19999 (->50Hz)
+ * TIM2 config: 240MHz APB1 clock, Prescaler=59 (->4MHz), Period=19999 (->200Hz)
  * Pulse: 1000-2000 us -> compare 4000-8000
  */
 
@@ -29,8 +29,6 @@ static motor_state_t motor_state;
 static QueueHandle_t motor_cmd_queue = NULL;
 static volatile motor_owner_t motor_owner = MOTOR_OWNER_MANUAL;
 static volatile bool flight_arm_request = false;
-static volatile bool flight_output_valid = false;
-static fc_motor_output_t flight_output;
 static volatile uint32_t flight_output_tick = 0U;
 
 /* TIM2 tick rate: 240MHz / (Prescaler+1) = 240MHz/60 = 4MHz -> 0.25us per tick */
@@ -49,20 +47,17 @@ void ROS2_Motor_Init(void)
     motor_state.failsafe = false;
     motor_owner = MOTOR_OWNER_MANUAL;
     flight_arm_request = false;
-    flight_output_valid = false;
-    memset(&flight_output, 0, sizeof(flight_output));
     flight_output_tick = 0U;
 
-    /* Reconfigure TIM2 for ESC PWM: 50Hz */
+    /* Reconfigure TIM2 for ESC PWM: 200Hz */
     /* Stop timer first */
     HAL_TIM_PWM_Stop(&htim2, TIM_CHANNEL_1);
     HAL_TIM_PWM_Stop(&htim2, TIM_CHANNEL_2);
     HAL_TIM_PWM_Stop(&htim2, TIM_CHANNEL_3);
     HAL_TIM_PWM_Stop(&htim2, TIM_CHANNEL_4);
 
-    /* Reconfigure for 50Hz ESC PWM */
     __HAL_TIM_SET_PRESCALER(&htim2, 60 - 1);      /* 240MHz/60 = 4MHz */
-    __HAL_TIM_SET_AUTORELOAD(&htim2, 20000 - 1);  /* 4MHz/20000 = 50Hz */
+    __HAL_TIM_SET_AUTORELOAD(&htim2, 20000 - 1);  /* 4MHz/20000 = 200Hz */
 
     /* Set all channels to minimum (disarmed) */
     __HAL_TIM_SET_COMPARE(&htim2, MOTOR1_CHANNEL, US_TO_TICKS(0));
@@ -76,9 +71,9 @@ void ROS2_Motor_Init(void)
     HAL_TIM_PWM_Start(&htim2, MOTOR3_CHANNEL);
     HAL_TIM_PWM_Start(&htim2, MOTOR4_CHANNEL);
 
-    motor_cmd_queue = xQueueCreate(4, sizeof(ros2_motor_msg_t));
+    motor_cmd_queue = xQueueCreate(1, sizeof(ros2_motor_msg_t))   /* xQueueOverwrite asserts on any other length */;
 
-    DEBUG_INFO("[Motor] TIM2 reconfigured for 50Hz ESC PWM");
+    DEBUG_INFO("[Motor] TIM2 reconfigured for 200Hz ESC PWM");
     DEBUG_INFO("[Motor] Channels: CH1(PA0) CH2(PA1) CH3(PA2) CH4(PB11)");
     DEBUG_INFO("[Motor] PWM range: %d-%d us", MOTOR_PWM_MIN_US, MOTOR_PWM_MAX_US);
 }
@@ -239,22 +234,9 @@ void ROS2_Motor_Task(void *argument)
             if (!flight_arm_request && motor_state.armed) {
                 ROS2_Motor_Disarm();
             }
-            if (motor_state.armed && flight_output_valid && (age <= 100U)) {
-                taskENTER_CRITICAL();
-                for (uint8_t i = 0U; i < MOTOR_COUNT; i++) {
-                    motor_state.pwm_us[i] = (uint16_t)(
-                        MOTOR_PWM_MIN_US +
-                        ((uint32_t)flight_output.pwm[i] *
-                         (MOTOR_PWM_MAX_US - MOTOR_PWM_MIN_US) / 255U));
-                    set_pwm_channel(
-                        (i == 0U) ? MOTOR1_CHANNEL :
-                        (i == 1U) ? MOTOR2_CHANNEL :
-                        (i == 2U) ? MOTOR3_CHANNEL : MOTOR4_CHANNEL,
-                        motor_state.pwm_us[i]);
-                }
-                taskEXIT_CRITICAL();
-                motor_state.last_cmd_tick = now;
-            } else if (motor_state.armed && (age > 100U)) {
+            /* the output itself is written by ROS2_Motor_SubmitFlightOutput, in the
+             * control loop's own cycle; this task arms and watches its age */
+            if (motor_state.armed && (age > 100U)) {
                 ROS2_Motor_FlightFault();
             }
         } else {
@@ -283,18 +265,22 @@ void ROS2_Motor_RequestFlightArm(void)
 
 void ROS2_Motor_FlightDisarm(void)
 {
+    if (motor_owner == MOTOR_OWNER_MANUAL) {
+        return;   /* FC_Task calls this every cycle while disarmed: leave a manual motor test alone */
+    }
     flight_arm_request = false;
-    flight_output_valid = false;
     if (motor_state.armed) {
         ROS2_Motor_Disarm();
     }
-    motor_owner = MOTOR_OWNER_NONE;
+    motor_owner = MOTOR_OWNER_MANUAL;
 }
 
 void ROS2_Motor_FlightFault(void)
 {
+    if (motor_owner == MOTOR_OWNER_MANUAL) {
+        return;   /* nothing of the flight controller's is running */
+    }
     flight_arm_request = false;
-    flight_output_valid = false;
     if (motor_state.armed || !motor_state.failsafe) {
         ROS2_Motor_EmergencyStop();
     }
@@ -308,9 +294,16 @@ void ROS2_Motor_SubmitFlightOutput(const fc_motor_output_t *output)
         return;
     }
     taskENTER_CRITICAL();
-    flight_output = *output;
     flight_output_tick = osKernelGetTickCount();
-    flight_output_valid = output->valid && output->armed;
+    if ((motor_owner == MOTOR_OWNER_FLIGHT) && flight_arm_request && motor_state.armed &&
+        output->valid && output->armed) {
+        for (uint8_t i = 0U; i < MOTOR_COUNT; i++) {
+            /* from the float, not from pwm[]: 8 bits is 4 us per step */
+            ROS2_Motor_SetPWM(i, (uint16_t)(MOTOR_PWM_MIN_US +
+                output->normalized[i] * (float)(MOTOR_PWM_MAX_US - MOTOR_PWM_MIN_US) + 0.5f));
+        }
+        motor_state.last_cmd_tick = flight_output_tick;
+    }
     taskEXIT_CRITICAL();
 }
 

@@ -7,6 +7,7 @@
 #include "fc_compass.h"
 #include "gps_parser.h"
 #include "gps_port.h"
+#include "stm32h7xx_hal.h"   /* tests/stubs */
 
 #define NEAR(a, b, tol) (fabs((a) - (b)) <= (tol))
 #define DEG (3.141592653589793 / 180.0)
@@ -781,6 +782,60 @@ static void test_null_port_never_fixes(void)
     assert(!port.healthy(port.context));
 }
 
+UART_HandleTypeDef huart7;   /* gps_port_uart.c links against it */
+
+/* The UART port reports a fix once. A receiver that has gone silent must read as
+ * "no data", not as the last fix repeated (which the flight task stamps as new). */
+static void test_uart_port_does_not_repeat_a_fix(void)
+{
+    gps_port_t port;
+    fc_gps_sample_t sample;
+    uint8_t frame[UBX_NAV_PVT_FRAME];
+    uint8_t payload[UBX_NAV_PVT_PAYLOAD];
+
+    memset(payload, 0, sizeof(payload));
+    payload[11] = 0x08U;
+    payload[12] = 0x02U;
+    payload[14] = 9U;
+    put_i32(&payload[15], (int32_t)(105.8542 * 1e7));
+    put_i32(&payload[19], (int32_t)(21.0285 * 1e7));
+    ubx_frame(frame, payload, (uint8_t)UBX_NAV_PVT_PAYLOAD, false);
+
+    GPS_Port_UartBind(&port);
+    assert(port.init(port.context));
+    for (uint32_t i = 0U; i < sizeof(frame); i++) {
+        GPS_Port_RxByte(frame[i]);
+    }
+    assert(port.read_latest(port.context, &sample) == GPS_PORT_OK);
+    assert(NEAR(sample.lat_deg, 21.0285, 1e-4));
+    assert(port.read_latest(port.context, &sample) == GPS_PORT_NO_DATA);
+}
+
+/* A position expires when no accepted fix follows it, and the jump gate restarts:
+ * the vehicle has moved during the outage, so the first fix after it is far away. */
+static void test_gps_position_expires(void)
+{
+    fc_gps_config_t config;
+    fc_gps_state_t state;
+    fc_gps_sample_t s;
+    FC_GPS_ConfigDefault(&config);
+    FC_GPS_Init(&config, &state);
+    assert(FC_GPS_SetHome(&config, &state, HOME_LAT, HOME_LON, HOME_ALT));
+    memset(&s, 0, sizeof(s));
+    s.lat_deg = HOME_LAT; s.lon_deg = HOME_LON; s.alt_m = HOME_ALT;
+    s.hdop = 1.0f; s.num_sats = 10U; s.fix_type = 3U;
+    s.timestamp_us = 1000000U;
+    assert(FC_GPS_Update(&config, &state, &s));
+    FC_GPS_CheckTimeout(&state, 1000000U + FC_GPS_TIMEOUT_US);
+    assert(FC_GPS_IsValid(&state));
+    FC_GPS_CheckTimeout(&state, 1000001U + FC_GPS_TIMEOUT_US);
+    assert(!FC_GPS_IsValid(&state));
+    s.lat_deg = HOME_LAT + 0.0004;     /* 44 m further, beyond pos_gate_m */
+    s.timestamp_us = 9000000U;
+    assert(FC_GPS_Update(&config, &state, &s));
+    assert(FC_GPS_IsValid(&state));
+}
+
 /* End to end: a parsed UBX fix must survive the sanity gates and come out as a
  * metric local position, which is exactly the path the firmware runs. */
 static void test_parser_into_gps_module(void)
@@ -849,6 +904,8 @@ int main(void)
     test_parser_ubx_checksum_rejected();
     test_parser_ubx_resyncs_on_garbage();
     test_null_port_never_fixes();
+    test_uart_port_does_not_repeat_a_fix();
+    test_gps_position_expires();
     test_parser_into_gps_module();
     printf("ALL NAV TESTS PASSED\n");
     return 0;

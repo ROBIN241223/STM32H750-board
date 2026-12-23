@@ -58,7 +58,8 @@ static imu_port_status_t spi_port_read_latest(void *context, fc_imu_sample_t *sa
         imu_port_status_t status = ICM42688_ReadLatest(&port->devices[i], &candidate);
 
         if (status == IMU_PORT_ERROR) {
-            port->devices[i].ready = false;
+            /* ready stays set: the next call tries again, so one bad transfer
+             * does not remove the IMU until the next reboot */
             best = IMU_PORT_ERROR;
             continue;
         }

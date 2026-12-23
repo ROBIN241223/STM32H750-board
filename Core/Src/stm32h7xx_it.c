@@ -57,6 +57,17 @@ extern UART_HandleTypeDef huart2;
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
 
+/* Motors off, from any context and without the RTOS or HAL: a stuck CPU would
+ * otherwise leave TIM2 repeating the last throttle. */
+void FC_MotorsOff(void)
+{
+  TIM2->CCR1 = 0U;
+  TIM2->CCR2 = 0U;
+  TIM2->CCR3 = 0U;
+  TIM2->CCR4 = 0U;
+  TIM2->EGR = TIM_EGR_UG;   /* load the preloaded compare values now */
+}
+
 /* USER CODE END 0 */
 
 /* External variables --------------------------------------------------------*/
@@ -77,6 +88,7 @@ extern TIM_HandleTypeDef htim16;
 void NMI_Handler(void)
 {
   /* USER CODE BEGIN NonMaskableInt_IRQn 0 */
+  FC_MotorsOff();
 
   /* USER CODE END NonMaskableInt_IRQn 0 */
   /* USER CODE BEGIN NonMaskableInt_IRQn 1 */
@@ -92,6 +104,7 @@ void NMI_Handler(void)
 void HardFault_Handler(void)
 {
   /* USER CODE BEGIN HardFault_IRQn 0 */
+  FC_MotorsOff();
 
   /* USER CODE END HardFault_IRQn 0 */
   while (1)
@@ -107,6 +120,7 @@ void HardFault_Handler(void)
 void MemManage_Handler(void)
 {
   /* USER CODE BEGIN MemoryManagement_IRQn 0 */
+  FC_MotorsOff();
 
   /* USER CODE END MemoryManagement_IRQn 0 */
   while (1)
@@ -122,6 +136,7 @@ void MemManage_Handler(void)
 void BusFault_Handler(void)
 {
   /* USER CODE BEGIN BusFault_IRQn 0 */
+  FC_MotorsOff();
 
   /* USER CODE END BusFault_IRQn 0 */
   while (1)
@@ -137,6 +152,7 @@ void BusFault_Handler(void)
 void UsageFault_Handler(void)
 {
   /* USER CODE BEGIN UsageFault_IRQn 0 */
+  FC_MotorsOff();
 
   /* USER CODE END UsageFault_IRQn 0 */
   while (1)

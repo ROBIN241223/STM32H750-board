@@ -27,8 +27,8 @@
  * authority on every axis (a unit torque swings each participating motor by
  * ~0.707) and thrust_norm 0..1 maps to every motor directly.
  *
- * Saturation is resolved like PX4 airmode-disabled: the torque deltas are
- * scaled down (thrust is preserved) so all motors stay within [0, 1].  The
+ * Saturation is resolved by priority: roll/pitch first, then thrust (lowered
+ * when roll/pitch needs the room, never raised), then yaw.  The
  * old signed params (roll_scale / pitch_sign / yaw_scale / yaw_sign /
  * max_delta_norm) are gone: signal direction falls out of the geometry
  * (PX/PY/KM) exactly like PX4.
@@ -48,6 +48,7 @@ typedef struct {
     float max_slew_norm;                    /* per-motor ramp limit (0 = off) */
     float previous_normalized[FC_MIXER_MAX_ROTORS];
     uint32_t initialized;
+    float achieved_torque[3];               /* roll, pitch, yaw really delivered (after priority and slew) */
 } fc_mixer_config_t;
 
 #ifdef __cplusplus

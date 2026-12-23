@@ -204,7 +204,10 @@ bool FC_Mixer_Compute(fc_mixer_config_t *config, const fc_torque_cmd_t *torque,
 {
     float e[4][4];
     float m[4][4];
-    float delta[FC_MIXER_MAX_ROTORS];
+    float base[FC_MIXER_MAX_ROTORS];   /* roll/pitch part, then thrust + roll/pitch */
+    float yaw[FC_MIXER_MAX_ROTORS];
+    float rp_max = 0.0f;
+    float rp_min = 0.0f;
     float thr;
     float alpha;
     int n;
@@ -221,6 +224,7 @@ bool FC_Mixer_Compute(fc_mixer_config_t *config, const fc_torque_cmd_t *torque,
         return false;
     }
     memset(output, 0, sizeof(*output));
+    memset(config->achieved_torque, 0, sizeof(config->achieved_torque));
     output->armed = armed;
     if (!armed) {
         output->valid = true;
@@ -236,34 +240,41 @@ bool FC_Mixer_Compute(fc_mixer_config_t *config, const fc_torque_cmd_t *torque,
 
     thr = clampf_mx(thrust_norm, 0.0f, 1.0f);
     for (i = 0U; i < (uint32_t)n; i++) {
-        delta[i] = m[i][0] * torque->roll_torque + m[i][1] * torque->pitch_torque +
-                   m[i][2] * torque->yaw_torque;
+        base[i] = m[i][0] * torque->roll_torque + m[i][1] * torque->pitch_torque;
+        yaw[i] = m[i][2] * torque->yaw_torque;
+        rp_max = fmaxf(rp_max, base[i]);
+        rp_min = fminf(rp_min, base[i]);
     }
 
-    /* airmode-disabled desaturation: scale the deltas so every motor stays
-     * within [0, 1]; thrust is never reduced to make room. */
+    /* 1. roll/pitch: only scaled when the motor range itself is too small.
+     * Thrust is never raised to make room (airmode off), so a motor near idle
+     * on the ground does not spin up. */
+    alpha = 1.0f;
+    if ((rp_max - rp_min) > 1.0f) {
+        alpha = 1.0f / (rp_max - rp_min);
+    }
+    if ((alpha * rp_min) < -thr) {
+        alpha = thr / -rp_min;
+    }
+    /* 2. thrust gives way to roll/pitch at the top: losing height is
+     * recoverable, losing attitude control is not */
+    thr = fminf(thr, 1.0f - alpha * rp_max);
+    for (i = 0U; i < (uint32_t)n; i++) {
+        base[i] = thr + alpha * base[i];
+    }
+    /* 3. yaw takes what is left */
     alpha = 1.0f;
     for (i = 0U; i < (uint32_t)n; i++) {
-        float cap;
-        if (delta[i] > 1e-9f) {
-            cap = (1.0f - thr) / delta[i];
-            if (cap < alpha) {
-                alpha = cap;
-            }
-        } else if (delta[i] < -1e-9f) {
-            cap = thr / (-delta[i]);
-            if (cap < alpha) {
-                alpha = cap;
-            }
+        if (yaw[i] > 1e-9f) {
+            alpha = fminf(alpha, (1.0f - base[i]) / yaw[i]);
+        } else if (yaw[i] < -1e-9f) {
+            alpha = fminf(alpha, base[i] / -yaw[i]);
         }
-    }
-    if (!isfinite(alpha)) {
-        alpha = 1.0f;
     }
     alpha = clampf_mx(alpha, 0.0f, 1.0f);
 
     for (i = 0U; i < (uint32_t)n; i++) {
-        float value = thr + alpha * delta[i];
+        float value = base[i] + alpha * yaw[i];
         value = clampf_mx(value, 0.0f, 1.0f);
         if (config->max_slew_norm > 0.0f) {
             value = clampf_mx(value,
@@ -273,6 +284,17 @@ bool FC_Mixer_Compute(fc_mixer_config_t *config, const fc_torque_cmd_t *torque,
         config->previous_normalized[i] = value;
         output->normalized[i] = value;
         output->pwm[i] = (uint8_t)lroundf(value * 255.0f);
+    }
+    /* shortcut: projection, exact while the mix columns are orthogonal (every
+     * symmetric frame); an asymmetric frame needs the real effectiveness matrix */
+    for (uint32_t axis = 0U; axis < 3U; axis++) {
+        float num = 0.0f;
+        float den = 0.0f;
+        for (i = 0U; i < (uint32_t)n; i++) {
+            num += m[i][axis] * output->normalized[i];
+            den += m[i][axis] * m[i][axis];
+        }
+        config->achieved_torque[axis] = (den > 1e-6f) ? (num / den) : 0.0f;
     }
     output->valid = true;
     return true;

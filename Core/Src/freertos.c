@@ -20,7 +20,7 @@
 #include "ros2_sensor.h"
 #include "ros2_motor.h"
 #include "flight_controller.h"
-#include "imu_port.h"
+#include "imu_icm42688.h"
 #include "fdcan_comm.h"
 #include "sd_logger.h"
 #include "ota_update.h"
@@ -210,6 +210,47 @@ static void System_Heartbeat_Task(void *argument)
     }
 }
 
+/* --- IMUs: ICM-42688 on SPI1 (IMU0) and SPI2 (IMU1), hardware chip select --- */
+static imu_icm42688_t imu_dev[2];
+
+static bool imu_xfer(void *ctx, const uint8_t *tx, uint8_t *rx, size_t n)
+{
+    return HAL_SPI_TransmitReceive((SPI_HandleTypeDef *)ctx, (uint8_t *)tx, rx, (uint16_t)n, 2U) == HAL_OK;
+}
+
+static void imu_cs(void *ctx, bool active)
+{
+    (void)ctx;
+    (void)active;   /* hardware NSS: low for the whole transfer */
+}
+
+/* FC_Init runs before the scheduler, where FreeRTOS keeps SysTick masked: HAL_Delay would hang. */
+static void imu_delay(void *ctx, uint32_t ms)
+{
+    (void)ctx;
+    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+    DWT->LAR = 0xC5ACCE55U;
+    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+    const uint32_t start = DWT->CYCCNT;
+    while ((DWT->CYCCNT - start) < ms * (SystemCoreClock / 1000U)) {}
+}
+
+static uint64_t imu_time_us(void *ctx)
+{
+    (void)ctx;
+    return (uint64_t)xTaskGetTickCount() * 1000U;
+}
+
+static void imu_setup(uint32_t i, SPI_HandleTypeDef *h, imu_port_t *port)
+{
+    const imu_spi_bus_t bus = { imu_xfer, imu_cs, imu_delay, imu_time_us, h };
+    h->Init.NSSPMode = SPI_NSS_PULSE_DISABLE;                   /* CubeMX pulses CS between bytes */
+    h->Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_4;        /* 64 MHz / 4: the part takes 24 MHz at most */
+    (void)HAL_SPI_Init(h);
+    ICM42688_ConfigDefault(&imu_dev[i], &bus);
+    ICM42688_AsPort(&imu_dev[i], port);
+}
+
 /* USER CODE END Application */
 
 /* =========================================================================== */
@@ -229,8 +270,8 @@ void MX_FREERTOS_Init(void)
     ROS2_Comm_Init();
     ROS2_Sensor_Init();
     ROS2_Motor_Init();
-    IMU_Port_Null_Init(&imu0_port);
-    IMU_Port_Null_Init(&imu1_port);
+    imu_setup(0U, &hspi1, &imu0_port);
+    imu_setup(1U, &hspi2, &imu1_port);
     (void)FC_Init(&imu0_port, &imu1_port);
     FDCAN_Comm_Init();
     OTA_Init();

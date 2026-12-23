@@ -65,6 +65,22 @@ Reset_Handler:
 /* Call the clock system initialization function.*/
   bl  SystemInit
 
+/* Copy the control code to ITCM, 64 bits at a time (one ECC word) */
+  ldr r0, =_sitcm
+  ldr r1, =_eitcm
+  ldr r2, =_siitcm
+  b LoopCopyItcm
+
+CopyItcm:
+  ldrd r4, r5, [r2], #8
+  strd r4, r5, [r0], #8
+
+LoopCopyItcm:
+  cmp r0, r1
+  bcc CopyItcm
+  dsb
+  isb
+
 /* Copy the data segment initializers from flash to SRAM */
   ldr r0, =_sdata
   ldr r1, =_edata

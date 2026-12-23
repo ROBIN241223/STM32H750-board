@@ -769,13 +769,17 @@ static bool update_raw(const fc_mission_config_t *config, fc_mission_t *mission,
     }
 
     if (mission->active == 0U) {
-        /* last leg finished: freeze over the final point on the ground */
+        /* last leg finished: stay over the final point; after LAND keep going down
+         * until the land detector stops the motors (PX4), an altitude hold just
+         * above the ground can hover there for ever */
+        const bool land = (mission->count > 0U) &&
+            (mission->items[mission->count - 1U].cmd == FC_MISSION_NAV_LAND);
         sp->position_ned[0] = mission->ref_x;
         sp->position_ned[1] = mission->ref_y;
-        sp->position_ned[2] = -config->land_alt;
+        sp->position_ned[2] = land ? NAN : -mission->ref_alt;
         sp->velocity_ned[0] = 0.0f;
         sp->velocity_ned[1] = 0.0f;
-        sp->velocity_ned[2] = 0.0f;
+        sp->velocity_ned[2] = land ? config->descend_rate : 0.0f;
         sp->acceleration_ned[0] = 0.0f;
         sp->acceleration_ned[1] = 0.0f;
         sp->yaw_ned = state->yaw_rad;

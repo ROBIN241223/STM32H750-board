@@ -89,6 +89,11 @@ SECTIONS
     . = ALIGN(4);
   } >FLASH
 
+  /* shared startup file: the bootloader has no ITCM code to copy */
+  _sitcm = 0;
+  _eitcm = 0;
+  _siitcm = 0;
+
   _sidata = LOADADDR(.data);
 
   .data :

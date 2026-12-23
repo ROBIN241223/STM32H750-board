@@ -83,6 +83,49 @@ SECTIONS
     . = ALIGN(4);
   } >FLASH
 
+  /* unwind tables cannot reach from flash to ITCM; nothing unwinds through these */
+  /DISCARD/ :
+  {
+    *libc*.a:*mem*(.ARM.exidx* .ARM.extab*)
+  }
+
+  /* The 500 Hz control path runs from ITCM: 1-line QSPI at 40 MHz needs ~7 us per
+   * I-cache miss, which alone overran the 2 ms loop. Copied by Reset_Handler. */
+  .itcm :
+  {
+    _sitcm = .;
+    . = . + 8;         /* nothing at address 0: it would compare equal to NULL */
+    *flight_controller.o(.text .text* .rodata .rodata*)
+    *fc_estimator.o(.text .text* .rodata .rodata*)
+    *fc_compass.o(.text .text* .rodata .rodata*)
+    *fc_position.o(.text .text* .rodata .rodata*)
+    *fc_vmpc.o(.text .text* .rodata .rodata*)
+    *fc_attitude.o(.text .text* .rodata .rodata*)
+    *fc_rate.o(.text .text* .rodata .rodata*)
+    *fc_adapt.o(.text .text* .rodata .rodata*)
+    *fc_mixer.o(.text .text* .rodata .rodata*)
+    *fc_land.o(.text .text* .rodata .rodata*)
+    *fc_guard.o(.text .text* .rodata .rodata*)
+    *fc_hover.o(.text .text* .rodata .rodata*)
+    *fc_mission.o(.text .text* .rodata .rodata*)
+    *fc_sched.o(.text .text* .rodata .rodata*)
+    *fc_orb.o(.text .text* .rodata .rodata*)
+    *fc_gps.o(.text .text* .rodata .rodata*)
+    *ros2_motor.o(.text .text* .rodata .rodata*)
+    *imu_port_spi.o(.text .text* .rodata .rodata*)
+    *imu_icm42688.o(.text .text* .rodata .rodata*)
+    *stm32h7xx_hal_spi.o(.text .text* .rodata .rodata*)
+    *tasks.o(.text .text* .rodata .rodata*)
+    *queue.o(.text .text* .rodata .rodata*)
+    *list.o(.text .text* .rodata .rodata*)
+    *port.o(.text .text* .rodata .rodata*)
+    *libm*.a:*(.text .text* .rodata .rodata*)
+    *libc*.a:*mem*(.text .text* .rodata .rodata*)
+    . = ALIGN(8);
+    _eitcm = .;
+  } >ITCMRAM AT> FLASH
+  _siitcm = LOADADDR(.itcm);
+
   /* The program code and other data goes into FLASH */
   .text :
   {

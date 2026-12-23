@@ -218,9 +218,9 @@ bool FC_Estimator_Update(fc_estimator_config_t *config, fc_estimator_state_t *st
             config->gyro_bias_rad_s[i] = config->gyro_sum_rad_s[i] /
                 (float)config->calibration_count;
         }
-        accel_roll = atan2f(sample->accel_mps2[1], -sample->accel_mps2[2]);
+        accel_roll = atan2f(-sample->accel_mps2[1], -sample->accel_mps2[2]);
         accel_pitch = config->pitch_sign * atan2f(
-            -sample->accel_mps2[0],
+            sample->accel_mps2[0],
             sqrtf(sample->accel_mps2[1] * sample->accel_mps2[1] +
                   sample->accel_mps2[2] * sample->accel_mps2[2]));
         if ((sample->mag_valid != 0U) && finite3(sample->mag_ut)) {
@@ -298,9 +298,9 @@ bool FC_Estimator_Update(fc_estimator_config_t *config, fc_estimator_state_t *st
         /* Soft de-weighting. It never reaches zero, so unlike the old hard gate
          * this always recovers as soon as the load goes away. */
         float trust = 1.0f / (1.0f + load_ratio * load_ratio);
-        accel_roll = atan2f(sample->accel_mps2[1], -sample->accel_mps2[2]);
+        accel_roll = atan2f(-sample->accel_mps2[1], -sample->accel_mps2[2]);
         accel_pitch = config->pitch_sign * atan2f(
-            -sample->accel_mps2[0],
+            sample->accel_mps2[0],
             sqrtf(sample->accel_mps2[1] * sample->accel_mps2[1] +
                   sample->accel_mps2[2] * sample->accel_mps2[2]));
 

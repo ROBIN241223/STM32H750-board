@@ -12,6 +12,7 @@
 #include "fc_mixer.h"
 #include "fc_gps.h"
 #include "fc_compass.h"
+#include "fc_adapt.h"
 
 
 /* Minimal PX4-style parameter server.
@@ -70,6 +71,7 @@ void FC_Param_Apply(fc_attitude_config_t *att_cfg, fc_rate_config_t *rate_cfg,
                     fc_position_config_t *pos_cfg, fc_land_config_t *land_cfg,
                     fc_guard_config_t *guard_cfg, fc_mixer_config_t *mix_cfg,
                     fc_gps_config_t *gps_cfg, fc_compass_config_t *cmp_cfg);
+void FC_Param_ApplyAdapt(fc_adapt_t *a);
 
 #ifdef __cplusplus
 }

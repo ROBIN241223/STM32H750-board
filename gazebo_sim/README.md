@@ -1,13 +1,13 @@
 # STM32H750 quadcopter simulation
 
-This package provides a ROS 2 Jazzy and Gazebo Harmonic MVP for the STM32H750 project.
+This package provides a ROS 2 Jazzy and Gazebo Sim 10 simulation for the STM32H750 project.
 It reuses the existing motor command topic without requiring an STM32 board or a serial port.
 
 ## Intended environment
 
 - Ubuntu 24.04
 - ROS 2 Jazzy
-- Gazebo Harmonic
+- Gazebo Sim 10 (the scripts call `gz sim --force-version 10`; Harmonic is version 8)
 - `ros-jazzy-ros-gz-sim`
 - `ros-jazzy-ros-gz-bridge`
 - `ros-jazzy-actuator-msgs`
@@ -126,7 +126,7 @@ Enabled by default (`GZ_AVOID=0` turns it off). The pipeline runs in the C firmw
 1. **Map**: lidar returns (15 m range) mark cells of a 160 x 160 grid at 0.5 m (80 x 80 m). The
    grid rolls with the drone: 10 m from its centre it is re-centred on the drone, keeping
    what was seen (a fixed grid around home hid walls beyond 40 m, and a Go here 47 m north
-   flew into one). A cell needs A cell needs
+   flew into one). A cell needs
    two hits to count as occupied, so single noisy returns are ignored. Occupied cells are
    inflated by a 1.5 m safety margin (`GZ_AVOID_INFLATE`).
 2. **Route search**: Hybrid A* over position and 16 headings with a 2.5 m turn radius, so

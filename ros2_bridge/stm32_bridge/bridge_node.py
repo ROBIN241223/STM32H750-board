@@ -78,6 +78,9 @@ class STM32Bridge(Node):
         self.sub_ota = self.create_subscription(
             String, '/stm32/ota', self.cmd_ota_cb, 10)
 
+        self.mav_armed = False          # QGC holds the arming: its keepalive runs, ROS setpoints wait
+        self.mav_disarm_until = 0.0
+
         # Mark the workers live before starting either thread.
         self.mavlink_thread = None
         if self.get_parameter('enable_mavlink').value:
@@ -240,6 +243,24 @@ class STM32Bridge(Node):
             self.get_logger().error('STM32 rejected the mission upload')
         return accepted
 
+    def _send_fc(self, armed, thrust=0.0, roll=0.0, pitch=0.0, yaw_rate=0.0):
+        self._send_json({'t': 'fc', 'a': 1 if armed else 0,
+                         'th': thrust, 'r': roll, 'p': pitch, 'y': yaw_rate})
+
+    def _mavlink_arm(self, armed, now):
+        self.mav_armed = armed
+        if not armed:
+            self.mav_disarm_until = now + 1.0
+            self._send_json({'t': 'mi', 'op': 'abort'})
+            self._send_fc(False)
+
+    def _mavlink_keepalive(self, now):
+        """20 Hz. Only while QGC holds the arming (the firmware needs a live link), and
+        for a second after its disarm. Idle QGC stays silent: a constant armed=0 here
+        cut the motors of a vehicle flown from /stm32/cmd/flight."""
+        if self.mav_armed or now < self.mav_disarm_until:
+            self._send_fc(self.mav_armed)
+
     def _mavlink_loop(self):
         try:
             from pymavlink import mavutil
@@ -255,11 +276,11 @@ class STM32Bridge(Node):
         self.get_logger().info(f'QGC MAVLink UDP listening on 0.0.0.0:{self.mavlink_port}')
         uploaded = []
         expected = 0
-        armed = False
         last_hb = 0.0
         last_fc = 0.0
         while self.running:
             now = time.monotonic()
+            armed = self.mav_armed
             if now - last_hb >= 1.0:
                 mav.mav.heartbeat_send(mavutil.mavlink.MAV_TYPE_QUADROTOR,
                     mavutil.mavlink.MAV_AUTOPILOT_GENERIC,
@@ -267,8 +288,7 @@ class STM32Bridge(Node):
                     0, mavutil.mavlink.MAV_STATE_ACTIVE if armed else mavutil.mavlink.MAV_STATE_STANDBY)
                 last_hb = now
             if now - last_fc >= 0.05:
-                self._send_json({'t': 'fc', 'a': 1 if armed else 0,
-                                 'th': 0.0, 'r': 0.0, 'p': 0.0, 'y': 0.0})
+                self._mavlink_keepalive(now)
                 last_fc = now
             msg = mav.recv_match(blocking=True, timeout=0.1)
             if msg is None:
@@ -306,10 +326,8 @@ class STM32Bridge(Node):
                 command = int(msg.command)
                 result = mavutil.mavlink.MAV_RESULT_UNSUPPORTED
                 if command == mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM:
-                    armed = msg.param1 >= 0.5
+                    self._mavlink_arm(msg.param1 >= 0.5, time.monotonic())
                     result = mavutil.mavlink.MAV_RESULT_ACCEPTED
-                    if not armed:
-                        self._send_json({'t': 'mi', 'op': 'abort'})
                 elif command == mavutil.mavlink.MAV_CMD_MISSION_START:
                     self._send_json({'t': 'mi', 'op': 'start'})
                     result = mavutil.mavlink.MAV_RESULT_ACCEPTED
@@ -332,14 +350,13 @@ class STM32Bridge(Node):
     def cmd_flight_cb(self, msg):
         data = msg.data
         if len(data) >= 5:
-            self._send_json({
-                't': 'fc',
-                'a': 1 if data[4] > 0.5 else 0,
-                'th': float(data[0]),
-                'r': float(data[1]),
-                'p': float(data[2]),
-                'y': float(data[3]),
-            })
+            armed = data[4] > 0.5
+            if armed and self.mav_armed:
+                self.get_logger().warn('/stm32/cmd/flight ignored: QGC has armed the vehicle')
+                return
+            self.mav_armed = False      # a ROS disarm always wins
+            self.mav_disarm_until = 0.0
+            self._send_fc(armed, float(data[0]), float(data[1]), float(data[2]), float(data[3]))
 
     def cmd_gpio_cb(self, msg):
         data = msg.data

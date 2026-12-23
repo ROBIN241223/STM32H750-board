@@ -1,7 +1,7 @@
 #include "gps_port.h"
 #include "gps_parser.h"
 #include "stm32h7xx_hal.h"
-#include <string.h>
+#include <stddef.h>
 
 /* UART7 carries GPS 1 (README hardware table; USART1 is the debug console,
  * USART2 the ROS2 link, USART3 the RF link). The interrupt only pushes bytes into a ring; the parser runs in
@@ -19,15 +19,13 @@ static volatile uint32_t rx_tail;
 static volatile uint32_t rx_overruns;
 static uint8_t rx_byte;
 static gps_parser_t parser;
-static fc_gps_sample_t latched;
-static uint32_t latched_valid;
+static uint32_t had_fix;
 static uint32_t uart_started;
 
 bool GPS_Port_UartInit(void)
 {
     GPS_Parser_Init(&parser);
-    memset(&latched, 0, sizeof(latched));
-    latched_valid = 0U;
+    had_fix = 0U;
     rx_head = 0U;
     rx_tail = 0U;
     rx_overruns = 0U;
@@ -95,15 +93,12 @@ static gps_port_status_t uart_read(void *context, fc_gps_sample_t *sample)
             break;
         }
     }
-    if (got_fix != 0U) {
-        latched = parser.sample;
-        latched_valid = 1U;
+    if (!got_fix) {
+        return GPS_PORT_NO_DATA;   /* a fix is reported once: silence must look like silence */
     }
-    if (latched_valid == 0U) {
-        return GPS_PORT_NO_DATA;
-    }
+    had_fix = 1U;
     if (sample != NULL) {
-        *sample = latched;
+        *sample = parser.sample;
     }
     return GPS_PORT_OK;
 }
@@ -111,7 +106,7 @@ static gps_port_status_t uart_read(void *context, fc_gps_sample_t *sample)
 static bool uart_healthy(void *context)
 {
     (void)context;
-    return (latched_valid != 0U) && (uart_started != 0U);
+    return (had_fix != 0U) && (uart_started != 0U);
 }
 
 void GPS_Port_UartBind(gps_port_t *port)

@@ -70,13 +70,13 @@ static void test_estimator_pitch_sign(void)
     float pitch_plus;
     float pitch_minus;
 
-    /* Tilted accel (cos 20deg in z, -sin 20deg in x) -> non-zero accel pitch. */
+    /* Nose up 20 deg, at rest: the specific force (up) has a +X (forward) part. */
     FC_Estimator_ConfigDefault(&estimator_config);
     FC_Estimator_Init(&estimator_config, &estimator_state);
     sample.timestamp_us = 0U;
     sample.sequence = 0U;
     sample.status = 0U;
-    sample.accel_mps2[0] = -9.80665f * sinf(RAD(20.0f));
+    sample.accel_mps2[0] = 9.80665f * sinf(RAD(20.0f));
     sample.accel_mps2[1] = 0.0f;
     sample.accel_mps2[2] = -9.80665f * cosf(RAD(20.0f));
     sample.gyro_rad_s[0] = 0.0f;
@@ -100,7 +100,7 @@ static void test_estimator_pitch_sign(void)
     }
     pitch_minus = estimator_state_flip.pitch_rad;
 
-    assert(fabsf(pitch_plus) > RAD(10.0f));
+    assert(NEAR(pitch_plus, RAD(20.0f), RAD(1.0f)));   /* nose up is positive pitch */
     assert(fabsf(pitch_minus) > RAD(10.0f));
     assert(NEAR(pitch_plus, -pitch_minus, 1e-3f));
 }
@@ -145,7 +145,7 @@ static void test_estimator_accel_gate(void)
 {
     fc_estimator_state_t gated;
     fc_estimator_state_t ungated;
-    float accel_pitch_reading = atan2f(-1.6f, 9.80665f);
+    float accel_pitch_reading = atan2f(1.6f, 9.80665f);
 
     /* The reading really does claim a large tilt that is not there. */
     assert(fabsf(accel_pitch_reading) > RAD(9.0f));
@@ -173,7 +173,7 @@ static void test_estimator_accel_gate(void)
         FC_Estimator_Init(&config, &state);
         memset(&sample, 0, sizeof(sample));
         sample.mag_valid = 0U;
-        sample.accel_mps2[0] = -9.80665f * sinf(RAD(20.0f));
+        sample.accel_mps2[0] = 9.80665f * sinf(RAD(20.0f));
         sample.accel_mps2[1] = 0.0f;
         sample.accel_mps2[2] = -9.80665f * cosf(RAD(20.0f));
         for (uint32_t i = 0U; i < 4000U; i++) {
@@ -183,6 +183,33 @@ static void test_estimator_accel_gate(void)
             timestamp += 2000U;
         }
         assert(fabsf(state.pitch_rad - RAD(20.0f)) < RAD(1.0f));
+    }
+}
+
+/* Powered up on a slope: at rest the specific force is -R^T g, i.e. for roll phi
+ * and pitch theta (g sin(theta), -g sin(phi) cos(theta), -g cos(phi) cos(theta)).
+ * The estimate must come out with the true signs. */
+static void test_estimator_boot_on_slope(void)
+{
+    const float g = 9.80665f;
+    for (int s = 0; s < 4; s++) {
+        const float phi = RAD((s & 1) ? 7.0f : -7.0f);
+        const float theta = RAD((s & 2) ? 5.0f : -5.0f);
+        fc_estimator_config_t config;
+        fc_estimator_state_t state;
+        fc_imu_sample_t sample;
+        FC_Estimator_ConfigDefault(&config);
+        FC_Estimator_Init(&config, &state);
+        memset(&sample, 0, sizeof(sample));
+        sample.accel_mps2[0] = g * sinf(theta);
+        sample.accel_mps2[1] = -g * sinf(phi) * cosf(theta);
+        sample.accel_mps2[2] = -g * cosf(phi) * cosf(theta);
+        for (uint32_t i = 0U; i < 300U; i++) {
+            sample.timestamp_us = (uint64_t)(i + 1U) * 2000U;
+            FC_Estimator_Update(&config, &state, &sample);
+        }
+        assert(NEAR(state.roll_rad, phi, RAD(0.5f)));
+        assert(NEAR(state.pitch_rad, theta, RAD(0.5f)));
     }
 }
 
@@ -226,7 +253,7 @@ static void test_estimator_turn_holds_gyro(void)
         sample.timestamp_us = timestamp;
         sample.sequence = 300U + i;
         sample.gyro_rad_s[0] = -bank;
-        sample.accel_mps2[1] = 2.5f;                /* cornering load, wrong sign */
+        sample.accel_mps2[1] = -2.5f;               /* cornering load, wrong sign */
         sample.accel_mps2[2] = -9.47f;
         FC_Estimator_Update(&config, &state, &sample);
         timestamp += 2000U;
@@ -250,7 +277,7 @@ static void test_estimator_turn_holds_gyro(void)
     /* Come to a stop on the bank. Now the accelerometer really does read the
      * tilt, the vehicle is quiescent, and the correction has to come back --
      * the old gate could not do this once it had closed. */
-    sample.accel_mps2[1] = -g * sinf(bank);
+    sample.accel_mps2[1] = g * sinf(bank);     /* parked rolled left by bank */
     sample.accel_mps2[2] = -g * cosf(bank);
     FC_Estimator_FeedPosition(&state, pos, (float[3]){0.0f, 0.0f, 0.0f});
     for (uint32_t i = 0U; i < 500U; i++) {
@@ -384,6 +411,7 @@ typedef struct {
     uint32_t total_delay_ms;
     uint8_t who_am_i;
     bool reject_first_reset;
+    uint32_t fail_transfers;    /* the next N transfers report a bus error */
 } fake_bus_t;
 
 static int32_t fake_find(const fake_bus_t *bus, uint8_t addr, uint8_t value)
@@ -414,6 +442,10 @@ static bool fake_transfer(void *context, const uint8_t *tx, uint8_t *rx, size_t 
 
     for (size_t i = 0U; i < length; i++) {
         rx[i] = 0U;
+    }
+    if (bus->fail_transfers > 0U) {
+        bus->fail_transfers--;
+        return false;
     }
     if (bus->log_len < FAKE_LOG_COUNT) {
         bus->log_addr[bus->log_len] = addr;
@@ -574,15 +606,28 @@ static void test_imu_spi_sample(void)
     fake_set_be16(&bus, (uint8_t)(FAKE_DATA_ADDR + 10U), 16384U);  /* gyro z = 250 dps */
 
     assert(ICM42688_ReadLatest(&device, &sample) == IMU_PORT_OK);
-    /* FRD: still sitting still, so z down is +1 g and the rest are zero. */
+    /* Chip X fwd, Y left, Z up -> FRD: at rest the specific force is -1 g on Z down. */
     assert(NEAR(sample.accel_mps2[0], 0.0f, 1e-4f));
     assert(NEAR(sample.accel_mps2[1], 0.0f, 1e-4f));
-    assert(NEAR(sample.accel_mps2[2], 9.80665f, 1e-2f));
+    assert(NEAR(sample.accel_mps2[2], -9.80665f, 1e-2f));
     assert(NEAR(sample.gyro_rad_s[0], 0.0f, 1e-6f));
     assert(NEAR(sample.gyro_rad_s[1], 0.0f, 1e-6f));
-    assert(NEAR(sample.gyro_rad_s[2], 250.0f * 0.0174532925f, 1e-3f));
+    assert(NEAR(sample.gyro_rad_s[2], -250.0f * 0.0174532925f, 1e-3f));
     assert(sample.sequence == 1U);
     assert(sample.timestamp_us == 12345U);
+    /* X keeps its sign, Y flips (left -> right) */
+    fake_set_be16(&bus, (uint8_t)(FAKE_DATA_ADDR + 0U), 8192U);
+    fake_set_be16(&bus, (uint8_t)(FAKE_DATA_ADDR + 2U), 8192U);
+    fake_set_be16(&bus, (uint8_t)(FAKE_DATA_ADDR + 6U), 16384U);
+    fake_set_be16(&bus, (uint8_t)(FAKE_DATA_ADDR + 8U), 16384U);
+    {
+        fc_imu_sample_t s2;
+        const uint32_t seq = device.sequence;
+        assert(ICM42688_ReadLatest(&device, &s2) == IMU_PORT_OK);
+        assert(NEAR(s2.accel_mps2[0], 9.80665f, 1e-2f) && NEAR(s2.accel_mps2[1], -9.80665f, 1e-2f));
+        assert(s2.gyro_rad_s[0] > 4.0f && s2.gyro_rad_s[1] < -4.0f);
+        device.sequence = seq;
+    }
     /* Reading again must not resample from a stale buffer. */
     assert(ICM42688_ReadLatest(&device, &sample) == IMU_PORT_OK);
     assert(sample.sequence == 2U);
@@ -651,8 +696,16 @@ static void test_imu_spi_dual(void)
     assert(devices[1].ready);
     fake_set_be16(&bus0, (uint8_t)(FAKE_DATA_ADDR + 4U), 8192U);
     assert(interface.read_latest(interface.context, &sample) == IMU_PORT_OK);
-    assert(NEAR(sample.accel_mps2[2], 9.80665f, 1e-2f));
+    assert(NEAR(sample.accel_mps2[2], -9.80665f, 1e-2f));
     assert(sample.sequence == devices[0].sequence);
+
+    /* One failed transfer must not remove an IMU until the next reboot: the
+     * driver keeps trying and is back as soon as the bus is. */
+    bus0.fail_transfers = 1U;
+    bus1.fail_transfers = 1U;
+    assert(interface.read_latest(interface.context, &sample) != IMU_PORT_OK);
+    assert(interface.read_latest(interface.context, &sample) == IMU_PORT_OK);
+    assert(devices[0].ready && devices[1].ready);
 }
 
 static void test_attitude_defaults(void)
@@ -863,6 +916,75 @@ static void test_mixer_allocation(void)
     for (uint32_t i = 0U; i < 4U; i++) {
         assert(NEAR(output.normalized[i], 0.0f, 1e-6f));
     }
+}
+
+/* what the motors really produce, in the mixer's own torque/thrust units */
+static void mixer_achieved(const fc_motor_output_t *o, float a[4])
+{
+    const float *n = o->normalized;
+    a[0] = (-n[0] + n[1] + n[2] - n[3]) / (4.0f * 0.70710678f);
+    a[1] = (n[0] - n[1] + n[2] - n[3]) / (4.0f * 0.70710678f);
+    a[2] = (n[0] + n[1] - n[2] - n[3]) / 4.0f;
+    a[3] = (n[0] + n[1] + n[2] + n[3]) / 4.0f;
+}
+
+/* Priority: roll/pitch first, then thrust, then yaw. */
+static void test_mixer_priority(void)
+{
+    fc_mixer_config_t cfg;
+    fc_motor_output_t out;
+    float a[4];
+    fc_torque_cmd_t t = { 0.3f, 0.0f, 0.0f };
+
+    /* full throttle: attitude control must survive, thrust gives way */
+    FC_Mixer_ConfigDefault(&cfg);
+    cfg.max_slew_norm = 0.0f;
+    assert(FC_Mixer_Compute(&cfg, &t, 1.0f, true, &out));
+    mixer_achieved(&out, a);
+    assert(NEAR(a[0], 0.3f, 1e-3f));
+    assert(NEAR(a[3], 1.0f - 0.3f * 0.70710678f, 1e-3f));
+
+    /* yaw is what is dropped: roll and thrust keep their full value */
+    t.roll_torque = 0.4f; t.yaw_torque = 0.6f;
+    assert(FC_Mixer_Compute(&cfg, &t, 0.6f, true, &out));
+    mixer_achieved(&out, a);
+    assert(NEAR(a[0], 0.4f, 1e-3f));
+    assert(NEAR(a[3], 0.6f, 1e-3f));
+    assert(a[2] > 0.05f && a[2] < 0.3f);
+
+    /* thrust is never RAISED to make room (airmode off): near-idle throttle on
+     * the ground must not spin the motors up */
+    t.yaw_torque = 0.0f;
+    assert(FC_Mixer_Compute(&cfg, &t, 0.1f, true, &out));
+    mixer_achieved(&out, a);
+    assert(NEAR(a[3], 0.1f, 1e-3f));
+
+    /* random sweep: always inside [0,1], never the wrong sign on any axis,
+     * never more thrust than asked for */
+    uint32_t rng = 1U;
+    for (uint32_t k = 0U; k < 20000U; k++) {
+        float v[4];
+        for (uint32_t i = 0U; i < 4U; i++) {
+            rng = rng * 1664525U + 1013904223U;
+            v[i] = (float)(rng >> 8) / 16777216.0f;
+        }
+        t.roll_torque = 2.0f * v[0] - 1.0f;
+        t.pitch_torque = 2.0f * v[1] - 1.0f;
+        t.yaw_torque = 2.0f * v[2] - 1.0f;
+        assert(FC_Mixer_Compute(&cfg, &t, v[3], true, &out));
+        mixer_achieved(&out, a);
+        for (uint32_t i = 0U; i < 4U; i++) {
+            assert(out.normalized[i] >= 0.0f && out.normalized[i] <= 1.0f);
+        }
+        assert(a[3] <= v[3] + 1e-3f);
+        for (uint32_t i = 0U; i < 3U; i++) {
+            assert(NEAR(cfg.achieved_torque[i], a[i], 1e-3f));
+        }
+        assert(a[0] * t.roll_torque >= -1e-4f && fabsf(a[0]) <= fabsf(t.roll_torque) + 1e-3f);
+        assert(a[1] * t.pitch_torque >= -1e-4f && fabsf(a[1]) <= fabsf(t.pitch_torque) + 1e-3f);
+        assert(a[2] * t.yaw_torque >= -1e-4f && fabsf(a[2]) <= fabsf(t.yaw_torque) + 1e-3f);
+    }
+    printf("test_mixer_priority: OK\n");
 }
 
 static void test_position_defaults(void)
@@ -1535,10 +1657,21 @@ static void test_mission_hold_sequence(void)
         assert(t < 300.0f);
     }
 
-    /* land leg finished: frozen at the pad on the ground */
+    /* land leg finished: over the pad, still going down until the land detector
+     * says so (holding 0.05 m hovered there for a minute) */
     assert(sp.position_ned[0] == 0.0f);
     assert(sp.position_ned[1] == 0.0f);
-    assert(NEAR(sp.position_ned[2], -cfg.land_alt, 1e-4f));
+    assert(isnan(sp.position_ned[2]));
+    assert(NEAR(sp.velocity_ned[2], cfg.descend_rate, 1e-4f));
+    {   /* a roof below still stops that descent */
+        static fc_avoid_t av;
+        memset(&av, 0, sizeof(av));
+        fc_estimator_state_t up = st;
+        up.pos_ned[2] = -5.0f;
+        fc_position_setpoint_t roof = sp;
+        FC_Avoid_ConstrainDown(&av, &up, &roof, 2.0f, dt);
+        assert(roof.position_ned[2] < -3.0f && roof.velocity_ned[2] == 0.0f);
+    }
     assert(FC_Mission_Active(&m) == 0U);
     assert(FC_Mission_Index(&m) == 3U);
     /* ~7.5 s climb + 2 s hold + ~9.8 s descent */
@@ -3281,6 +3414,7 @@ int main(void)
     test_estimator();
     test_estimator_pitch_sign();
     test_estimator_accel_gate();
+    test_estimator_boot_on_slope();
     test_estimator_turn_holds_gyro();
     test_estimator_rest_gate_reopens();
     test_estimator_gyro_bias_online();
@@ -3296,6 +3430,7 @@ int main(void)
     test_rate_level();
     test_rate_error();
     test_mixer_allocation();
+    test_mixer_priority();
     test_position_defaults();
     test_position_zup_hover();
     test_position_zup_hold();

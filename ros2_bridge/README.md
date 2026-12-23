@@ -32,7 +32,8 @@ ros2 run stm32_bridge bridge_node.py --ros-args -p serial_port:=/dev/ttyUSB0
 
 Trong QGC, tạo UDP link tới địa chỉ IP Raspberry Pi, port `14550`. Bridge phát
 heartbeat MAVLink và nhận mission upload. Cấu hình bằng ROS parameters:
-`mavlink_udp_port:=14550 enable_mavlink:=true`.
+`mavlink_udp_port:=14550 enable_mavlink:=true`. Khi QGC đã arm, lệnh arm từ
+`/stm32/cmd/flight` bị bỏ qua; lệnh disarm luôn có hiệu lực.
 
 Mission hỗ trợ hiện tại: waypoint (16), loiter turns (18), loiter time (19),
 RTL (20), land (21), takeoff (22); tối đa 32 item. Với tọa độ global, bridge
@@ -53,9 +54,9 @@ dùng item đầu tiên làm gốc cục bộ và chuyển độ cao relative-al
 
 | Topic | Type | Nội dung |
 |-------|------|----------|
-| `/stm32/cmd/motor` | `Float32MultiArray` | `[m1, m2, m3, m4, armed]` (0-255 PWM) |
+| `/stm32/cmd/motor` | `Float32MultiArray` | `[m1, m2, m3, m4, armed]` (0-255, ngoài khoảng này bị từ chối) |
 | `/stm32/cmd/flight` | `Float32MultiArray` | `[thrust, roll_rad, pitch_rad, yaw_rate_rad_s, armed]` |
-| `/stm32/cmd/gpio` | `Int32MultiArray` | `[pin_number, value]` |
+| `/stm32/cmd/gpio` | `Int32MultiArray` | `[pin_number, value]` (firmware chưa xử lý) |
 | `/stm32/cmd/fdcan_tx` | `Int32MultiArray` | `[can_id, dlc, data0, ...]` |
 | `/stm32/cmd/sdlog` | `String` | `{"start": true}` hoặc `{"start": false}` |
 | `/stm32/ota` | `String` | JSON OTA command (xem bên dưới) |
@@ -69,7 +70,7 @@ ros2 topic echo /stm32/sensor
 # Kiểm tra hệ thống
 ros2 topic echo /stm32/status
 
-# Điều khiển motor (PWM 0-255, armed=1)
+# Điều khiển motor (0-255, armed=1). THÁO CÁNH QUẠT trước
 ros2 topic pub /stm32/cmd/motor std_msgs/Float32MultiArray "{data: [100, 100, 100, 100, 1]}"
 
 # Gửi setpoint flight controller: thrust, roll, pitch, yaw-rate, armed
@@ -83,12 +84,13 @@ ros2 topic pub /stm32/cmd/sdlog std_msgs/String '{"data": "{\"start\":false}"}'
 
 # Gửi FDCAN
 ros2 topic pub /stm32/cmd/fdcan_tx std_msgs/Int32MultiArray "{data: [256, 8, 1, 2, 3, 4, 5, 6, 7, 8]}"
-
-# Điều khiển GPIO (VD: toggle LED PD6)
-ros2 topic pub /stm32/cmd/gpio std_msgs/Int32MultiArray "{data: [6, 1]}"
 ```
 
 ## OTA Firmware Update
+
+> **Chưa dùng được.** App chỉ link cho bank A nên firmware trả `error_bank_b_not_linked` ở bước REBOOT,
+> và chưa có rollback. Cập nhật bằng ST-Link, xem [README chính](../README.md#nạp-lên-board).
+> Phần dưới là thiết kế.
 
 ```bash
 # Cập nhật firmware qua serial
@@ -111,16 +113,16 @@ ros2 topic pub /stm32/ota std_msgs/String '{"data": "{\"cmd\":\"begin\",\"size\"
 
 - **Dual-bank**: App A luôn chạy safe, firmware mới ghi vào App B
 - **CRC32**: Verify toàn bộ firmware trước khi swap
-- **Boot counter**: Nếu boot fail 3 lần → rollback về App_A
+- **Boot counter**: có trường dữ liệu, chưa có logic rollback
 - **QSPI W25Q64**: 8MB external flash cho firmware storage
 
 ## Flash Layout (QSPI W25Q64)
 
 ```
-0x000000 - 0x003FFF : Config/Status (16KB)
-0x004000 - 0x0FBFFF : App A - current firmware (1008KB)
-0x0FC000 - 0x1F7FFF : App B - OTA target firmware (1008KB)
-0x1F8000 - 0x1FFFFF : Bootloader metadata (32KB)
+0x000000 - 0x0FBFFF : App A - current firmware (1008KB)
+0x0FC000 - 0x0FFFFF : Config/Status (16KB)
+0x100000 - 0x1FBFFF : App B - OTA target firmware (1008KB)
+0x1FC000 - 0x1FFFFF : Bootloader metadata (16KB)
 0x200000 - 0x7FFFFF : Reserved
 ```
 

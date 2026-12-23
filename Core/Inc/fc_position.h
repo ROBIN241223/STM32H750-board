@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include "fc_types.h"
+#include "fc_vmpc.h"
 
 
 typedef struct {
@@ -29,6 +30,10 @@ typedef struct {
     float vel_dot_cutoff;
     uint32_t vel_dot_valid;
     uint32_t initialized;
+    float drag_lin;          /* drag feed-forward (lin + quad |v|) v on the reference velocity, 1/s */
+    float drag_quad;         /* 1/m */
+    float tilt_tau_s;        /* velocity MPC (fc_vmpc) instead of the velocity P/D: tilt response, 0 = off */
+    fc_vmpc_t vmpc;
 } fc_position_config_t;
 
 typedef struct {

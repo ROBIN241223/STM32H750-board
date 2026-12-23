@@ -56,6 +56,8 @@ Core/Src/fc_orb.c \
 Core/Src/fc_param.c \
 Core/Src/fc_mission.c \
 Core/Src/fc_hover.c \
+Core/Src/fc_adapt.c \
+Core/Src/fc_vmpc.c \
 Core/Src/fc_planner.c \
 Core/Src/fc_slam.c \
 Core/Src/fc_avoid.c \
@@ -271,6 +273,9 @@ OBJECTS += $(addprefix $(BUILD_DIR)/,$(notdir $(ASM_SOURCES:.s=.o)))
 vpath %.s $(sort $(dir $(ASM_SOURCES)))
 OBJECTS += $(addprefix $(BUILD_DIR)/,$(notdir $(ASMM_SOURCES:.S=.o)))
 vpath %.S $(sort $(dir $(ASMM_SOURCES)))
+
+# control and navigation math: -Og is ~2x slower
+$(BUILD_DIR)/fc_%.o: OPT = -O2
 
 $(BUILD_DIR)/%.o: %.c Makefile | $(BUILD_DIR) 
 	$(CC) -c $(CFLAGS) -Wa,-a,-ad,-alms=$(BUILD_DIR)/$(notdir $(<:.c=.lst)) $< -o $@

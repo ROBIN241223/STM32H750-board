@@ -203,6 +203,7 @@ bool FC_GPS_Update(fc_gps_config_t *config, fc_gps_state_t *state,
                              vel_ned[1] * vel_ned[1] +
                              vel_ned[2] * vel_ned[2]);
     state->updates++;
+    state->last_update_us = sample->timestamp_us;
     state->valid = 1U;
     return true;
 }
@@ -224,4 +225,14 @@ bool FC_GPS_GetLocal(const fc_gps_state_t *state, float pos_ned[3], float vel_ne
 bool FC_GPS_IsValid(const fc_gps_state_t *state)
 {
     return (state != NULL) && (state->valid != 0U) && (state->home_set != 0U);
+}
+
+void FC_GPS_CheckTimeout(fc_gps_state_t *state, uint64_t now_us)
+{
+    if ((state == NULL) || (state->updates == 0U) ||
+        (now_us <= state->last_update_us + FC_GPS_TIMEOUT_US)) {
+        return;
+    }
+    state->valid = 0U;
+    state->updates = 0U;   /* the jump gate restarts: the vehicle moved meanwhile */
 }

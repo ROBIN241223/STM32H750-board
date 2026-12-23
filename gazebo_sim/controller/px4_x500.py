@@ -101,6 +101,12 @@ LOG_FIELDS = (
     'guard', 'gc', 'ml', 'ld', 'launched',
     'cap', 'cpv',   # avoidance speed cap (0 = none), collision-prevention allowed speed (-1 = not limiting)
     'hover',        # hover thrust in use (estimated mass)
+    # control commands, loop by loop: attitude and rate setpoint, rate PID torque
+    # (tq_* above is what the mixer got), torque the mixer delivered, motor commands 0..1,
+    # J0/J and cancelled disturbance torque per axis, battery voltage and its scale
+    'att_sp_r', 'att_sp_p', 'att_sp_y', 'rate_sp_x', 'rate_sp_y', 'rate_sp_z',
+    'pid_r', 'pid_p', 'pid_y', 'ach_r', 'ach_p', 'ach_y', 'n0', 'n1', 'n2', 'n3',
+    'k_r', 'k_p', 'k_y', 'd_r', 'd_p', 'd_y', 'vbat', 'bscale',
 )
 
 def _default_log_path():
@@ -239,6 +245,30 @@ class EstimatorState(ctypes.Structure):
         ('at_rest', ctypes.c_uint8),
     ]
 
+# fc_vmpc_t (fc_vmpc.h): horizontal velocity MPC
+class Vmpc(ctypes.Structure):
+    _fields_ = [
+        ('kp', ctypes.c_float), ('tau', ctypes.c_float),
+        ('h', ctypes.c_float * 225), ('s', ctypes.c_float * 15), ('step', ctypes.c_float),
+        ('u', ctypes.c_float * 30), ('a', ctypes.c_float * 2), ('init', ctypes.c_uint32),
+    ]
+
+# fc_adapt_t (fc_adapt.h): DOB / INDI / RLS / gain schedule / coriolis
+class Adapt(ctypes.Structure):
+    _fields_ = [
+        ('g0', ctypes.c_float * 3), ('j', ctypes.c_float * 3),
+        ('motor_tau_s', ctypes.c_float), ('lpf_hz', ctypes.c_float),
+        ('gs_slope', ctypes.c_float), ('dob_hz', ctypes.c_float), ('dob_lim', ctypes.c_float),
+        ('dob_en', ctypes.c_uint32), ('rls_en', ctypes.c_uint32), ('indi_en', ctypes.c_uint32),
+        ('coriolis_en', ctypes.c_uint32),
+        ('u_act', ctypes.c_float * 3), ('w_f', ctypes.c_float * 3), ('wd_f', ctypes.c_float * 3),
+        ('u_f1', ctypes.c_float * 3), ('u_f', ctypes.c_float * 3),
+        ('c_f1', ctypes.c_float * 3), ('c_f', ctypes.c_float * 3),
+        ('wd_slow', ctypes.c_float * 3), ('um_slow', ctypes.c_float * 3),
+        ('k_rls', ctypes.c_float * 3), ('p', ctypes.c_float * 3), ('k', ctypes.c_float * 3),
+        ('d', ctypes.c_float * 3), ('rls_valid', ctypes.c_uint32 * 3), ('init', ctypes.c_uint32),
+    ]
+
 class PositionConfig(ctypes.Structure):
     _fields_ = [
         ('gain_pos', ctypes.c_float * 3),
@@ -253,6 +283,8 @@ class PositionConfig(ctypes.Structure):
         ('vel_prev', ctypes.c_float * 3), ('vel_dot', ctypes.c_float * 3),
         ('vel_dot_cutoff', ctypes.c_float), ('vel_dot_valid', ctypes.c_uint32),
         ('initialized', ctypes.c_uint32),
+        ('drag_lin', ctypes.c_float), ('drag_quad', ctypes.c_float), ('tilt_tau_s', ctypes.c_float),
+        ('vmpc', Vmpc),
     ]
 
 class PositionSetpoint(ctypes.Structure):
@@ -308,6 +340,7 @@ class MixerConfig(ctypes.Structure):
         ('max_slew_norm', ctypes.c_float),
         ('previous_normalized', ctypes.c_float * 4),
         ('initialized', ctypes.c_uint32),
+        ('achieved_torque', ctypes.c_float * 3),
     ]
 
 class TorqueCmd(ctypes.Structure):
@@ -720,6 +753,49 @@ rate_cfg.lim_rate_int[0] = 0.064
 rate_cfg.lim_rate_int[1] = 0.064
 rate_cfg.lim_rate_int[2] = 0.04
 
+# --- load-adaptive control (fc_adapt.c, fc_vmpc.c) -----------------------
+# GZ_CTRL: comma list of what runs on top of the PID, e.g. GZ_CTRL=dob,drag or GZ_CTRL=none.
+# Default: everything except indi. The firmware has them off (fc_param.c) until g0 is measured.
+#   mpc drag dob indi rls coriolis gs batt     (indi replaces dob)
+# Always on: hover thrust estimator (GZ_HOVER_EST=0 turns it off), priority allocation.
+CTRL_ALL = ('mpc', 'drag', 'dob', 'indi', 'rls', 'coriolis', 'gs', 'batt')
+CTRL = [c for c in os.environ.get('GZ_CTRL', 'mpc,drag,dob,rls,coriolis,gs,batt').split(',') if c and c != 'none']
+if set(CTRL) - set(CTRL_ALL):
+    sys.exit('GZ_CTRL: unknown %s, use %s' % (sorted(set(CTRL) - set(CTRL_ALL)), ','.join(CTRL_ALL)))
+_lib.FC_Adapt_ConfigDefault.argtypes = [ctypes.POINTER(Adapt)]
+_lib.FC_Adapt_ConfigDefault.restype = None
+_lib.FC_Adapt_Update.argtypes = [ctypes.POINTER(Adapt)] + [ctypes.POINTER(ctypes.c_float)] * 3 + \
+    [ctypes.c_float, ctypes.c_float, ctypes.c_bool, ctypes.POINTER(ctypes.c_float)]
+_lib.FC_Adapt_Update.restype = None
+_lib.FC_Adapt_ReplacesIntegrator.argtypes = [ctypes.POINTER(Adapt)]
+_lib.FC_Adapt_ReplacesIntegrator.restype = ctypes.c_bool
+_lib.FC_Battery_Scale.argtypes = [ctypes.POINTER(ctypes.c_float)] + [ctypes.c_float] * 3
+_lib.FC_Battery_Scale.restype = ctypes.c_float
+adapt = Adapt()
+_lib.FC_Adapt_ConfigDefault(ctypes.byref(adapt))
+# x500: 4 * 0.7071 * 10.1 N * 0.174 m / 0.0236 kg m^2 and 4 * 10.1 N * 0.016 m / 0.0439 kg m^2
+adapt.g0[0] = adapt.g0[1] = float(os.environ.get('GZ_G0_RP', '211'))
+adapt.g0[2] = float(os.environ.get('GZ_G0_YAW', '14.8'))
+adapt.j[0] = adapt.j[1] = 0.0236
+adapt.j[2] = 0.0439
+adapt.motor_tau_s = float(os.environ.get('GZ_MOT_TAU', '0.025'))
+adapt.lpf_hz = float(os.environ.get('GZ_AD_LPF', '8'))     # this loop runs at ~100 Hz, not 500
+adapt.dob_en = 'dob' in CTRL
+adapt.indi_en = 'indi' in CTRL
+adapt.rls_en = 'rls' in CTRL
+adapt.coriolis_en = 'coriolis' in CTRL
+adapt.gs_slope = float(os.environ.get('GZ_GS_SLOPE', '1.0')) if 'gs' in CTRL else 0.0
+if 'drag' in CTRL:
+    pos_cfg.drag_lin = float(os.environ.get('GZ_DRAG_LIN', '0.105'))
+    pos_cfg.drag_quad = float(os.environ.get('GZ_DRAG_QUAD', '0'))
+if 'mpc' in CTRL:
+    pos_cfg.tilt_tau_s = float(os.environ.get('GZ_TILT_TAU', '0.25'))
+# GZ_BATT=1: the simulated battery sags with load and drains; thrust goes with V^2
+BATT_SIM = os.environ.get('GZ_BATT', '0') == '1'
+BATT_V_NOM = 16.0
+BATT_DRAIN = float(os.environ.get('GZ_BATT_DRAIN', '0.015'))   # V/s
+batt = {'v': BATT_V_NOM, 't0': None}
+
 # --- C land detector + attitude guard (Phase E) --------------------------
 # FC_Guard_Init snapshots the base att/rate gains above; from now on the C
 # guard owns every STAB/RECOVER gain override and restore.
@@ -894,7 +970,7 @@ def alloc_loss(vals):
     out = []
     for n in vals:
         # the motor model is the plant: fixed, not the controller's (learned) hover thrust
-        w = hover_w * math.sqrt(max(0.0, n) / MOTOR_N_HOVER)
+        w = hover_w * math.sqrt(max(0.0, n) / MOTOR_N_HOVER) * batt['v'] / BATT_V_NOM
         out.append(max(0.0, min(WMAX, w)))
     return out
 
@@ -1124,6 +1200,10 @@ def main():
     max_tilt_deg = 0.0
     max_tilt_t = 0.0
     leg_stats = {}
+    pid_torque = [0.0, 0.0, 0.0]
+    batt_v_filt = ctypes.c_float(0.0)
+    batt_scale = 1.0
+    adapt_air = False
     log_next = 0.0
     stop_reason = 'timeout'
     log = FlightLog(LOG_PATH or _default_log_path(), [
@@ -1142,6 +1222,7 @@ def main():
         ('descend_rate', DESC_R),
         ('accept_xy', XY_ACC_R),
         ('cruise_speed', CRUISE),
+        ('ctrl', ','.join(CTRL) or 'none'),
         ('guard_stab_deg', STAB_TILT),
         ('guard_recover_deg', RECOVER_TILT),
         ('guard_stab_ttri', STAB_TTRI),
@@ -1165,6 +1246,8 @@ def main():
             out.acc_sp_ned[0], out.acc_sp_ned[1], out.acc_sp_ned[2],
             guard_, gc, ml, ld, int(launched),
             mission.speed_cap, avoid.cp_v_allow, pos_cfg.hover_thrust,
+            *last_sp['att'], *last_rate_sp, *pid_torque, *mix_cfg.achieved_torque, *motor.normalized,
+            *adapt.k, *adapt.d, batt['v'], batt_scale,
         ))
 
     def finish_mission(t_now):
@@ -1670,6 +1753,8 @@ def main():
                     print('! rate update invalid during hold, disarming', flush=True)
                     publish(0.0, 0.0, 0.0, 0.0)
                     break
+                _lib.FC_Adapt_Update(ctypes.byref(adapt), (ctypes.c_float * 3)(*torque_axis), state.gyro_rad_s,
+                                     mix_cfg.achieved_torque, 1.0, dt, False, torque_axis)
                 torque.roll_torque = torque_axis[0]
                 torque.pitch_torque = torque_axis[1]
                 torque.yaw_torque = torque_axis[2]
@@ -1698,14 +1783,14 @@ def main():
             ok_m = _lib.FC_Mission_Update(ctypes.byref(msn_cfg), ctypes.byref(mission),
                                           ctypes.byref(state), ctypes.c_float(dt), ctypes.byref(sp))
             if not ok_m or not mission_started:
-                # no active mission: park at the pad on the ground (land_alt) and
-                # let the fade below settle it onto the ground for the disarm
+                # no active mission: over the pad, going down until touchdown like
+                # the last setpoint of FC_Mission_Update; the ramp below does the rest
                 sp.position_ned[0] = mission.ref_x
                 sp.position_ned[1] = mission.ref_y
-                sp.position_ned[2] = -0.05
+                sp.position_ned[2] = float('nan') if mission_started else -0.05
                 sp.velocity_ned[0] = 0.0
                 sp.velocity_ned[1] = 0.0
-                sp.velocity_ned[2] = 0.0
+                sp.velocity_ned[2] = msn_cfg.descend_rate if mission_started else 0.0
                 sp.acceleration_ned[0] = 0.0
                 sp.acceleration_ned[1] = 0.0
                 sp.acceleration_ned[2] = 0.0
@@ -1792,10 +1877,25 @@ def main():
 
             # rate loop: feed C rate counters with actual body rates (gyro)
             if not _lib.FC_RateControl_Update(ctypes.byref(rate_cfg), rate_sp, state.gyro_rad_s,
-                                              ctypes.c_float(dt), ctypes.c_bool(False), torque_axis):
+                                              ctypes.c_float(dt),
+                                              ctypes.c_bool(_lib.FC_Adapt_ReplacesIntegrator(ctypes.byref(adapt))),
+                                              torque_axis):
                 print('! rate update invalid, disarming', flush=True)
                 publish(0.0, 0.0, 0.0, 0.0)
                 break
+            # same order as FC_Task: battery scale, load-adaptive layer, mixer
+            if BATT_SIM:
+                if batt['t0'] is None and launched:
+                    batt['t0'] = now
+                used = 0.0 if batt['t0'] is None else BATT_DRAIN * (now - batt['t0'])
+                batt['v'] = max(13.2, 16.4 - used - 1.0 * sum(motor.normalized) / 4.0)
+            batt_scale = _lib.FC_Battery_Scale(ctypes.byref(batt_v_filt), batt['v'],
+                                               BATT_V_NOM if 'batt' in CTRL else 0.0, dt)
+            adapt_air = launched and (not land_out.ground_contact if adapt_air else z > 0.5 and touch_t is None)
+            u_applied = (ctypes.c_float * 3)(*(a / batt_scale for a in mix_cfg.achieved_torque))
+            pid_torque[:] = torque_axis
+            _lib.FC_Adapt_Update(ctypes.byref(adapt), (ctypes.c_float * 3)(*torque_axis), state.gyro_rad_s,
+                                 u_applied, pos_cfg.hover_thrust / HOVER0, dt, adapt_air, torque_axis)
             # GZ_SYSID=A: torque doublet (+A 0.1 s, -A 0.1 s) every 2 s above 1.5 m,
             # cycling roll/pitch/yaw, so drone-rf-tuner/tools/gazebo_sysid.py can fit
             # the rate plant (gain, motor tau). Log with GZ_LOG_HZ=1000 (every step).
@@ -1803,9 +1903,9 @@ def main():
                 ph = (now - t_start) % 2.0
                 if 1.0 <= ph < 1.2:
                     torque_axis[int((now - t_start) // 2.0) % 3] += SYSID_AMP if ph < 1.1 else -SYSID_AMP
-            torque.roll_torque = torque_axis[0]
-            torque.pitch_torque = torque_axis[1]
-            torque.yaw_torque = torque_axis[2]
+            torque.roll_torque = torque_axis[0] * batt_scale
+            torque.pitch_torque = torque_axis[1] * batt_scale
+            torque.yaw_torque = torque_axis[2] * batt_scale
 
             # --- vertical thrust -------------------------------------------------
             # out.thrust_ned is the NED thrust vector from the C position controller;
@@ -1845,7 +1945,7 @@ def main():
                     log_event(now, 'touchdown', 'land_detector z=%.3f' % z)
 
             # --- mixer ----------------------------------------------------------
-            if not _lib.FC_Mixer_Compute(ctypes.byref(mix_cfg), ctypes.byref(torque), ctypes.c_float(thr),
+            if not _lib.FC_Mixer_Compute(ctypes.byref(mix_cfg), ctypes.byref(torque), ctypes.c_float(thr * batt_scale),
                                          ctypes.c_bool(True), ctypes.byref(motor)):
                 print('! mixer compute invalid, disarming', flush=True)
                 publish(0.0, 0.0, 0.0, 0.0)

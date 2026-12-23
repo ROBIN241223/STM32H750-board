@@ -81,7 +81,7 @@ void FC_Position_ConfigDefault(fc_position_config_t *config)
     config->lim_vel_up = 3.0f;
     config->lim_vel_down = 1.5f;
     config->lim_thr_min = 0.12f;
-    config->lim_thr_max = 1.0f;
+    config->lim_thr_max = 0.9f;      /* the last 10 % stays for attitude control */
     config->lim_thr_xy_margin = 0.3f;
     config->lim_tilt = 45.0f * 3.141592653589793f / 180.0f;
     config->lim_acc_h = 3.0f;   /* MPC_ACC_HOR_MAX */
@@ -102,6 +102,7 @@ void FC_Position_Reset(fc_position_config_t *config)
     set_zero3(config->vel_prev);
     set_zero3(config->vel_dot);
     config->vel_dot_valid = 0U;
+    config->vmpc.init = 0U;
     config->initialized = 1U;
 }
 
@@ -361,6 +362,33 @@ bool FC_Position_Update(fc_position_config_t *config, const fc_estimator_state_t
         if (isfinite(setpoint->acceleration_ned[i])) {
             acc_sp[i] += setpoint->acceleration_ned[i];
         }
+    }
+
+    if ((config->tilt_tau_s > 0.0f) && (config->gain_pos[0] > 0.0f)) {
+        /* MPC instead of the horizontal P/D/feed-forward; the integrator stays for the wind */
+        float e[2], ed[2], a_ref[2], acc[2] = {0.0f, 0.0f};
+        if ((config->vmpc.init == 0U) || (config->vmpc.kp != config->gain_pos[0]) ||
+            (config->vmpc.tau != config->tilt_tau_s)) {
+            FC_Vmpc_Init(&config->vmpc, config->gain_pos[0], config->tilt_tau_s);
+        }
+        for (uint32_t i = 0U; i < 2U; i++) {
+            /* from the limited vel_sp, so MPC_XY_CRUISE and the obstacle layer still hold */
+            e[i] = (vel_ff[i] - vel_sp[i]) / config->gain_pos[0];
+            ed[i] = state->vel_ned[i] - vel_ff[i];
+            a_ref[i] = isfinite(setpoint->acceleration_ned[i]) ? setpoint->acceleration_ned[i] : 0.0f;
+        }
+        FC_Vmpc_Update(&config->vmpc, e, ed, a_ref,
+                       (config->lim_acc_h > 0.0f) ? config->lim_acc_h : config->gravity, dt, acc);
+        acc_sp[0] = acc[0] + config->vel_int[0];
+        acc_sp[1] = acc[1] + config->vel_int[1];
+    }
+
+    {
+        /* drag feed-forward: on the reference velocity, so it cannot feed back on itself */
+        const float k_drag = config->drag_lin +
+            config->drag_quad * sqrtf(vel_ff[0] * vel_ff[0] + vel_ff[1] * vel_ff[1]);
+        acc_sp[0] += k_drag * vel_ff[0];
+        acc_sp[1] += k_drag * vel_ff[1];
     }
 
     /* MPC_ACC_HOR_MAX: cap horizontal acceleration demand so a large cross-track

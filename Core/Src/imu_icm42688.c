@@ -238,6 +238,11 @@ imu_port_status_t ICM42688_ReadLatest(void *context, fc_imu_sample_t *sample)
     if (!isfinite(sample->accel_mps2[2]) || !isfinite(sample->gyro_rad_s[2])) {
         return IMU_PORT_INVALID_SAMPLE;
     }
+    /* chip frame (flat, X forward) is X fwd, Y left, Z up; the controller is FRD */
+    sample->accel_mps2[1] = -sample->accel_mps2[1];
+    sample->accel_mps2[2] = -sample->accel_mps2[2];
+    sample->gyro_rad_s[1] = -sample->gyro_rad_s[1];
+    sample->gyro_rad_s[2] = -sample->gyro_rad_s[2];
     sample->status = 0U;
     return IMU_PORT_OK;
 }

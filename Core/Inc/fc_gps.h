@@ -68,8 +68,11 @@ typedef struct {
     uint32_t valid;            /* fix is usable by the controller */
     uint32_t rejected;         /* fixes dropped by the sanity gates */
     uint32_t updates;
+    uint64_t last_update_us;   /* timestamp of the last accepted fix */
     uint32_t initialized;
 } fc_gps_state_t;
+
+#define FC_GPS_TIMEOUT_US 1000000U   /* position lost this long after the last accepted fix */
 
 #ifdef __cplusplus
 extern "C" {
@@ -100,6 +103,8 @@ bool FC_GPS_Update(fc_gps_config_t *config, fc_gps_state_t *state,
 /* Local NED position and velocity of the last accepted fix. */
 bool FC_GPS_GetLocal(const fc_gps_state_t *state, float pos_ned[3], float vel_ned[3]);
 
+/* Drops the position once no fix has been accepted for FC_GPS_TIMEOUT_US. */
+void FC_GPS_CheckTimeout(fc_gps_state_t *state, uint64_t now_us);
 bool FC_GPS_IsValid(const fc_gps_state_t *state);
 
 #ifdef __cplusplus

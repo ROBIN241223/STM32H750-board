@@ -17,8 +17,8 @@
  * ESC PWM CONFIGURATION
  * =========================================================================== */
 
-#define MOTOR_PWM_FREQ_HZ       50          /* ESC standard: 50Hz (20ms period) */
-#define MOTOR_PWM_PERIOD_US     20000       /* 20ms = 20000us */
+#define MOTOR_PWM_FREQ_HZ       200
+#define MOTOR_PWM_PERIOD_US     5000
 #define MOTOR_PWM_MIN_US        1000        /* min pulse: 1ms = 1000us (idle) */
 #define MOTOR_PWM_MAX_US        2000        /* max pulse: 2ms = 2000us (full) */
 #define MOTOR_PWM_ARM_US        500         /* arming pulse: 0.5ms */

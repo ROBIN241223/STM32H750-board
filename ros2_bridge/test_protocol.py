@@ -273,6 +273,62 @@ def test_all_message_types():
 
 
 # ============================================================================
+# Test 9: who may arm: QGC (MAVLink) and /stm32/cmd/flight must not fight
+# ============================================================================
+def _bridge():
+    """The real STM32Bridge without ROS 2, a serial port or threads."""
+    import types
+    from unittest import mock
+    node = types.ModuleType('rclpy.node')
+    node.Node = object
+    msgs = types.ModuleType('std_msgs.msg')
+    msgs.String = msgs.Float32MultiArray = msgs.Int32MultiArray = object
+    with mock.patch.dict(sys.modules, {'serial': types.ModuleType('serial'), 'rclpy': types.ModuleType('rclpy'),
+                                       'rclpy.node': node, 'std_msgs': types.ModuleType('std_msgs'),
+                                       'std_msgs.msg': msgs}):
+        sys.modules.pop('bridge_node', None)
+        import bridge_node
+    b = bridge_node.STM32Bridge.__new__(bridge_node.STM32Bridge)
+    b.mav_armed = False
+    b.mav_disarm_until = 0.0
+    b.sent = []
+    b._send_json = b.sent.append
+    b.get_logger = lambda: mock.Mock()
+    return b
+
+
+def test_mavlink_does_not_override_ros():
+    from types import SimpleNamespace as NS
+    b = _bridge()
+    b._mavlink_keepalive(1.0)
+    assert b.sent == [], f"QGC idle must stay silent, sent {b.sent}"
+    b.cmd_flight_cb(NS(data=[0.5, 0.0, 0.0, 0.0, 1.0]))
+    b._mavlink_keepalive(2.0)
+    assert [m['a'] for m in b.sent] == [1], f"ROS setpoint was overridden: {b.sent}"
+
+    # QGC armed: keepalive runs, ROS setpoints are refused, a ROS disarm still works
+    b.sent.clear()
+    b._mavlink_arm(True, 3.0)
+    b._mavlink_keepalive(3.0)
+    b.cmd_flight_cb(NS(data=[0.9, 0.0, 0.0, 0.0, 1.0]))
+    assert [m.get('a') for m in b.sent] == [1] and b.sent[0]['th'] == 0.0, b.sent
+    b.cmd_flight_cb(NS(data=[0.0, 0.0, 0.0, 0.0, 0.0]))
+    b._mavlink_keepalive(3.1)
+    assert b.sent[-1]['a'] == 0 and not b.mav_armed, "ROS disarm must win"
+
+    # QGC disarm is repeated for a second (one lost line must not keep it flying), then silent
+    b._mavlink_arm(True, 10.0)
+    b.sent.clear()
+    b._mavlink_arm(False, 11.0)
+    b._mavlink_keepalive(11.5)
+    assert [m['a'] for m in b.sent if m['t'] == 'fc'] == [0, 0], b.sent
+    b.sent.clear()
+    b._mavlink_keepalive(12.5)
+    assert b.sent == [], b.sent
+    print("  [PASS] MAVLink and /stm32/cmd/flight ownership")
+
+
+# ============================================================================
 # Main
 # ============================================================================
 def main():
@@ -290,6 +346,7 @@ def main():
         ("CRC32 consistency", test_ota_crc32),
         ("OTA protocol flow", test_ota_protocol_flow),
         ("All message types", test_all_message_types),
+        ("Arming ownership", test_mavlink_does_not_override_ros),
     ]
 
     passed = 0

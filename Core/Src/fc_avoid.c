@@ -867,7 +867,7 @@ void FC_Avoid_ConstrainDown(fc_avoid_t *avoid, const fc_estimator_state_t *state
     }
     const float floor_alt = below + FC_AVOID_ROOF_CLEAR_M;
     avoid->floor_alt = floor_alt;
-    if (-sp->position_ned[2] < floor_alt) {
+    if (!(-sp->position_ned[2] >= floor_alt)) {      /* also a NaN altitude: descending by velocity */
         sp->position_ned[2] = -floor_alt;
         if (sp->velocity_ned[2] > 0.0f) {
             sp->velocity_ned[2] = 0.0f;         /* NED: no descending feed-forward */

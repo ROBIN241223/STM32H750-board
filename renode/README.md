@@ -57,8 +57,8 @@ clock after firmware startup so its counter and compare channels agree. This is
 a simulation-only workaround; it does not modify the UART smoke image or
 `ros2_motor.c`.
 
-With PSC=59 and ARR=19999, the aligned 4 MHz timer tick yields 200 Hz (not the
-50 Hz stated in the motor-module comments). The test reports measured pin duty
+With PSC=59 and ARR=19999, the aligned 4 MHz timer tick yields 200 Hz, the
+motor PWM rate of the firmware. The test reports measured pin duty
 for 1.0, 1.25, 1.5 and 2.0 ms compare pulses. It does not change the motor
 configuration or treat Renode results as measurements of physical hardware.
 

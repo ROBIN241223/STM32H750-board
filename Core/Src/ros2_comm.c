@@ -123,12 +123,14 @@ static bool parse_message(const char *json, ros2_parsed_msg_t *msg)
         return false;
 
     if (strcmp(type_str, "m") == 0) {
+        static const char *const keys[4] = { "m1", "m2", "m3", "m4" };
         msg->type = MSG_TYPE_CMD_MOTOR;
         msg->motor.armed = (json_get_int(json, "a", 0) == 1);
-        msg->motor.motor[0] = (uint8_t)json_get_int(json, "m1", 0);
-        msg->motor.motor[1] = (uint8_t)json_get_int(json, "m2", 0);
-        msg->motor.motor[2] = (uint8_t)json_get_int(json, "m3", 0);
-        msg->motor.motor[3] = (uint8_t)json_get_int(json, "m4", 0);
+        for (uint32_t i = 0U; i < 4U; i++) {
+            const int v = json_get_int(json, keys[i], 0);
+            if ((v < 0) || (v > 255)) return false;   /* 1500 (a pulse width) used to wrap to 220 = 86 % */
+            msg->motor.motor[i] = (uint8_t)v;
+        }
         return true;
     }
     else if (strcmp(type_str, "fc") == 0) {

@@ -43,7 +43,11 @@ static bool spi_read(void *ctx, uint8_t reg, uint8_t *val)
     SPI_HandleTypeDef *h = (SPI_HandleTypeDef *)ctx;
     uint8_t tx[2] = { (uint8_t)(reg | 0x80U), 0x00U };
     uint8_t rx[2] = { 0U, 0U };
-    if (HAL_SPI_TransmitReceive(h, tx, rx, 2U, SPI_TIMEOUT_MS) != HAL_OK) {
+    /* FC_Task reads the same IMU: it must not run in the middle of this transfer */
+    vTaskSuspendAll();
+    const HAL_StatusTypeDef st = HAL_SPI_TransmitReceive(h, tx, rx, 2U, SPI_TIMEOUT_MS);
+    (void)xTaskResumeAll();
+    if (st != HAL_OK) {
         return false;
     }
     *val = rx[1];

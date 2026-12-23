@@ -9,6 +9,8 @@
 #include "fc_compass.h"
 #include "fc_mission.h"
 #include "fc_hover.h"
+#include "fc_adapt.h"
+#include "ros2_sensor.h"
 #include "gps_port.h"
 #include "FreeRTOS.h"
 #include "task.h"
@@ -52,6 +54,9 @@ static uint32_t mission_staging_count;
 static uint32_t mission_staging_expected;
 static bool mission_start_requested;
 static fc_hover_t hover;            /* hover thrust (mass) estimate of this flight */
+static fc_adapt_t adapt;
+static float batt_v_nom;            /* BAT_V_NOM, 0 = no sag compensation */
+static float batt_v_filt;
 static float hover_param;           /* MPC_THR_HOVER: where each flight starts */
 
 /* Latest state snapshot shared with the telemetry scheduler callbacks.      */
@@ -363,6 +368,10 @@ bool FC_Init(const imu_port_t *primary, const imu_port_t *secondary)
     FC_Param_Apply(&attitude_config, &rate_config, &position_config,
                    &land_config, &guard_config, &mixer_config,
                    &gps_config, &compass_config);
+    FC_Adapt_ConfigDefault(&adapt);
+    FC_Param_ApplyAdapt(&adapt);
+    batt_v_filt = 0.0f;
+    (void)FC_Param_GetFloat("BAT_V_NOM", &batt_v_nom);
     hover_param = position_config.hover_thrust;
     FC_Hover_Init(&hover, hover_param);
     {
@@ -506,18 +515,24 @@ void FC_Task(void *argument)
     fc_imu_sample_t corrected_sample;
     fc_imu_sample_t *selected_sample;
     fc_gps_sample_t gps_sample;
-    double gps_last_lat = 0.0;
-    double gps_last_lon = 0.0;
-    float gps_last_alt = 0.0f;
     float gps_pos_ned[3] = {0.0f, 0.0f, 0.0f};
     float gps_vel_ned[3] = {0.0f, 0.0f, 0.0f};
-    uint32_t gps_have_sample = 0U;
-    uint32_t gps_fix_count = 0U;
+    bool adapt_air = false;         /* from 0.5 m up until ground contact */
+    bool was_airborne = false;      /* above 0.3 m at the last known position of this flight */
     fc_torque_cmd_t torque;
     fc_motor_output_t output;
 
     (void)argument;
+    /* Watchdog: if this loop stops for 250 ms the chip resets, and reset stops the PWM. */
+    DBGMCU->APB4FZ1 |= DBGMCU_APB4FZ1_DBG_IWDG1;   /* but not while a debugger holds the core */
+    IWDG1->KR = 0xCCCCU;
+    IWDG1->KR = 0x5555U;
+    IWDG1->PR = 3U;                               /* LSI 32 kHz / 32 = 1 kHz */
+    IWDG1->RLR = 250U;
+    while (IWDG1->SR != 0U) {}
+    IWDG1->KR = 0xAAAAU;
     for (;;) {
+        IWDG1->KR = 0xAAAAU;
         /* Single cooperative tick source; callbacks publish orb topics.     */
         FC_Sched_Tick(&control_sched, 2000U);
         apply_rate_pid_requests();
@@ -558,7 +573,7 @@ void FC_Task(void *argument)
         TickType_t link_age = xTaskGetTickCount() - setpoint.timestamp_ms;
         bool on_ground = (health.land_landed != 0U) ||
             ((estimator_state.pos_valid != 0U) ? (-estimator_state.pos_ned[2] < 0.3f)
-                                               : (setpoint.thrust_norm < 0.15f));
+                                               : (!was_airborne && (setpoint.thrust_norm < 0.15f)));
         bool link_lost = setpoint.armed &&
             (link_age > pdMS_TO_TICKS(on_ground ? 100U : FC_LINK_LOSS_AIR_MS));
         if (link_lost && on_ground) {
@@ -577,31 +592,35 @@ void FC_Task(void *argument)
             (gps_port.read_latest(gps_port.context, &gps_sample) == GPS_PORT_OK)) {
             gps_sample.timestamp_us = (uint64_t)xTaskGetTickCount() *
                                      (1000000U / configTICK_RATE_HZ);
-            gps_last_lat = gps_sample.lat_deg;
-            gps_last_lon = gps_sample.lon_deg;
-            gps_last_alt = gps_sample.alt_m;
-            gps_have_sample = 1U;
-            if (FC_GPS_Update(&gps_config, &gps_state, &gps_sample)) {
-                gps_fix_count++;
-            }
-        }
         /* Keep re-freezing home to the newest good fix while the vehicle is
          * parked, so arming always starts from the position we are actually
          * standing in. Once armed, home is frozen for the rest of the flight.
          * The quality gate matters here: a receiver that has not acquired yet
          * still reports a position, and freezing that would place home
          * hundreds of metres from the launch point. */
-        if ((gps_have_sample != 0U) && !setpoint.armed &&
-            FC_GPS_SampleAcceptable(&gps_config, &gps_sample)) {
-            (void)FC_GPS_SetHome(&gps_config, &gps_state,
-                                 gps_last_lat, gps_last_lon, gps_last_alt);
+            if (!setpoint.armed && FC_GPS_SampleAcceptable(&gps_config, &gps_sample)) {
+                (void)FC_GPS_SetHome(&gps_config, &gps_state,
+                                     gps_sample.lat_deg, gps_sample.lon_deg, gps_sample.alt_m);
+            }
+            (void)FC_GPS_Update(&gps_config, &gps_state, &gps_sample);
         }
+        FC_GPS_CheckTimeout(&gps_state, (uint64_t)xTaskGetTickCount() *
+                                        (1000000U / configTICK_RATE_HZ));
         /* With GPS_FUSE the fix *is* the position estimate; without it the
          * position comes from wherever the caller feeds it (sim ground truth),
          * so existing behaviour is untouched. */
-        if ((gps_fuse_enabled != 0U) && FC_GPS_IsValid(&gps_state)) {
-            (void)FC_GPS_GetLocal(&gps_state, gps_pos_ned, gps_vel_ned);
-            FC_Estimator_FeedPosition(&estimator_state, gps_pos_ned, gps_vel_ned);
+        if (gps_fuse_enabled != 0U) {
+            if (FC_GPS_IsValid(&gps_state)) {
+                (void)FC_GPS_GetLocal(&gps_state, gps_pos_ned, gps_vel_ned);
+                FC_Estimator_FeedPosition(&estimator_state, gps_pos_ned, gps_vel_ned);
+            } else {
+                estimator_state.pos_valid = 0U;   /* expired: do not fly on an old position */
+            }
+        }
+        if (!setpoint.armed) {
+            was_airborne = false;
+        } else if (estimator_state.pos_valid != 0U) {
+            was_airborne = (-estimator_state.pos_ned[2] > 0.3f);
         }
         /* Published here rather than next to the estimator snapshot so the topic
          * still reports fix quality when an unrelated fault cuts the loop short:
@@ -643,6 +662,8 @@ void FC_Task(void *argument)
         if (!setpoint.armed) {
             /* weighed again each flight: the payload may have changed */
             FC_Hover_Init(&hover, hover_param);
+            FC_Adapt_Reset(&adapt);
+            adapt_air = false;
             position_config.hover_thrust = hover_param;
             land_config.thr_hover = hover_param;
             health.output_valid = false;
@@ -736,6 +757,13 @@ void FC_Task(void *argument)
             }
             telemetry.trajectory = position_setpoint;
             telemetry.trajectory_valid = 1U;
+        } else if (normal_flight && position_mode && was_airborne) {
+            /* position lost in the air: the attitude setpoint is stale (thrust may be 0).
+             * Level out and sink slowly, as PX4's descend failsafe does.
+             * shortcut: open-loop descent, no height sensor; use the barometer once there is one */
+            setpoint_attitude_from_angles(0.0f, 0.0f, estimator_state.yaw_rad, attitude_sp);
+            thrust_norm = 0.97f * position_config.hover_thrust;
+            yaw_rate_sp = 0.0f;
         } else if (normal_flight) {
             setpoint_attitude_from_angles(setpoint.roll_rad, setpoint.pitch_rad,
                                           estimator_state.yaw_rad, attitude_sp);
@@ -784,13 +812,29 @@ void FC_Task(void *argument)
         {
             float rate_sp[3];
             float torque_axis[3];
+            float torque_pid[3];
+            float u_applied[3];
+            const float batt = FC_Battery_Scale(&batt_v_filt, ROS2_Sensor_LastVbatMv() * 0.001f,
+                                                batt_v_nom, dt);
+            /* without a position, a thrust near hover is the best sign of flight */
+            const float height = (estimator_state.pos_valid != 0U) ? -estimator_state.pos_ned[2] :
+                ((thrust_norm > 0.7f * hover_param) ? 1.0f : 0.0f);
+            /* until ground contact, not a height: with an off-centre load, dropping the
+             * cancelled torque just above the ground makes the vehicle lurch */
+            adapt_air = adapt_air ? (land_out.ground_contact == 0U) : (height > 0.5f);
+            for (uint32_t i = 0U; i < 3U; i++) {
+                u_applied[i] = mixer_config.achieved_torque[i] / batt;
+            }
             bool ok = FC_Attitude_Update(&attitude_config, &estimator_state, attitude_sp,
                                          yaw_rate_sp, rate_sp) &&
                 FC_RateControl_Update(&rate_config, rate_sp, estimator_state.gyro_rad_s, dt,
-                                      landed, torque_axis);
-            torque.roll_torque = torque_axis[0];
-            torque.pitch_torque = torque_axis[1];
-            torque.yaw_torque = torque_axis[2];
+                                      landed || FC_Adapt_ReplacesIntegrator(&adapt), torque_pid);
+            /* STAB / RECOVER fly on the plain PID with the guard's own gains */
+            FC_Adapt_Update(&adapt, torque_pid, estimator_state.gyro_rad_s, u_applied,
+                            hover.hover / hover.hover0, dt, adapt_air && normal_flight, torque_axis);
+            torque.roll_torque = torque_axis[0] * batt;
+            torque.pitch_torque = torque_axis[1] * batt;
+            torque.yaw_torque = torque_axis[2] * batt;
             if (ok) {
                 memcpy(telemetry.rate_sp, rate_sp, sizeof(telemetry.rate_sp));
                 memcpy(telemetry.torque, torque_axis, sizeof(telemetry.torque));
@@ -799,7 +843,7 @@ void FC_Task(void *argument)
                 telemetry.thrust_norm = thrust_norm;
             }
             ok = ok &&
-                FC_Mixer_Compute(&mixer_config, &torque, thrust_norm, true, &output);
+                FC_Mixer_Compute(&mixer_config, &torque, thrust_norm * batt, true, &output);
             if (!ok) {
                 health.fault_flags = FC_FAULT_CONTROLLER;
                 health.output_valid = false;

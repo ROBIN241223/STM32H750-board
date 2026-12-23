@@ -32,7 +32,7 @@ extern "C" {
 /* Port that never produces a fix, for boards without a receiver wired up. */
 void GPS_Port_Null_Init(gps_port_t *port);
 
-/* USART3 receiver: byte ring fed by the UART interrupt, parsed in task
+/* UART receiver: byte ring fed by the UART interrupt, parsed in task
  * context by gps_parser. */
 bool GPS_Port_UartInit(void);
 void GPS_Port_UartBind(gps_port_t *port);
