@@ -79,7 +79,7 @@ XY_ACC_R = float(os.environ.get('GZ_WP_ACC_R', '0.8'))        # waypoint accepta
 LAND_TOUCH_Z = 0.03    # m, Gazebo z on the pad is -0.013: on the ground below this
 LAND_RAMP_S = float(os.environ.get('GZ_LAND_RAMP_S', '2.0'))   # throttle down to idle over this
 LAND_HOLD_S = float(os.environ.get('GZ_LAND_HOLD_S', '5.0'))   # motors stop this long after touchdown
-CRUISE = float(os.environ.get('GZ_CRUISE', '5.0'))            # mission cruise speed (m/s), PX4 MPC_XY_CRUISE
+CRUISE = float(os.environ.get('GZ_CRUISE', '4.0'))            # mission cruise speed (m/s), as FC_Mission_ConfigDefault
 ACC_XY = float(os.environ.get('GZ_ACC_XY', '1.5'))            # reference-point accel (m/s^2)
 
 # --- flight-path logging (GZ_LOG / GZ_LOG_HZ / GZ_LOG_NOHEADER) ------------

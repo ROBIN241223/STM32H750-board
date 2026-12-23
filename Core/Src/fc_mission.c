@@ -42,7 +42,7 @@ void FC_Mission_ConfigDefault(fc_mission_config_t *config)
     config->climb_rate = 0.4f;
     config->descend_rate = 0.3f;
     config->land_alt = 0.05f;
-    config->cruise_speed = 5.0f;   /* PX4 MPC_XY_CRUISE default */
+    config->cruise_speed = 4.0f;   /* stops in 8.3 m, lidar sees 15 m (5 m/s: 12.4 m) */
     config->acc_xy = 1.5f;
     config->load_ratio = 1.0f;
 }
